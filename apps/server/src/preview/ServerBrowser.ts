@@ -768,6 +768,7 @@ const make = Effect.gen(function* () {
   const launchersDir = NodePath.join(config.stateDir, "server-browser", "launchers");
 
   const tabs = new Map<string, ServerTab>();
+  const idleSweepWake = yield* Queue.sliding<void>(1);
   const pendingTabs = new Map<
     string,
     { readonly agentId: string | null; promise?: Promise<ServerTab> }
@@ -1682,6 +1683,7 @@ const make = Effect.gen(function* () {
     page.on("close", () => dropTab(tab, true));
     page.on("crash", () => reopenCrashedTab(tab));
     tabs.set(key, tab);
+    Queue.offerUnsafe(idleSweepWake, undefined);
     reportLiveTabs();
     // A desktop page navigates on its own and can finish loading before these listeners attach.
     if (desktop) void page.waitForLoadState("load").then(() => reportLoaded(tab), constVoid);
@@ -4172,10 +4174,17 @@ const make = Effect.gen(function* () {
     ),
     Effect.forkScoped,
   );
-  yield* Effect.sync(closeIdleAgentTabs).pipe(
-    Effect.repeat(Schedule.spaced(IDLE_SWEEP_INTERVAL)),
-    Effect.forkScoped,
-  );
+  // Only run the 1-minute idle agent tab sweep while tabs exist (0 wakeups/s when empty).
+  yield* Effect.gen(function* () {
+    while (true) {
+      if (tabs.size === 0) {
+        yield* Queue.take(idleSweepWake);
+        continue;
+      }
+      yield* Effect.sleep(IDLE_SWEEP_INTERVAL);
+      closeIdleAgentTabs();
+    }
+  }).pipe(Effect.forkScoped);
   const environmentId = yield* environment.getEnvironmentId;
   const hostSession = broker
     .connect(

@@ -1049,6 +1049,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 
   .messages-timeline-row-frame {
     padding-inline: 0;
+    contain: layout style;
   }
 
   .settings-slider {
@@ -2417,7 +2418,7 @@ code {
    switch, virtualized scroll) never replays the fade. Opacity only, one shot,
    no layout change. */
 @media (prefers-reduced-motion: no-preference) {
-  .chat-markdown[data-streaming] > *,
+  .chat-markdown[data-streaming] > :not(:first-child),
   .chat-markdown[data-streaming] .chat-markdown-shiki,
   .chat-markdown[data-streaming] .chat-markdown-mermaid {
     transition: opacity 600ms ease-out;
@@ -2695,6 +2696,14 @@ code {
 .composer-tiptap:focus,
 .composer-tiptap .ProseMirror:focus {
   outline: none;
+}
+
+/* Pause Chromium's 2Hz caret blink after idle to eliminate compositor and GPU wakeups. */
+[data-caret-idle="true"] .composer-tiptap,
+[data-caret-idle="true"] .ProseMirror,
+[data-caret-idle="true"] textarea,
+[data-caret-idle="true"] input {
+  caret-animation: manual;
 }
 
 .composer-tiptap :not(pre) > code {

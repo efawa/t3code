@@ -1,4 +1,5 @@
 import type {
+  ClientSettings,
   DesktopBridge,
   DesktopPreviewAnnotationVoiceEvent,
   DesktopPreviewFindResultEvent,
@@ -33,13 +34,77 @@ function isSnapShotEvent(value: unknown): value is DesktopSnapShotEvent {
 
 exposeClerkBridge({ passkeys: true });
 
+interface PreloadBootPayload {
+  readonly branding?: ReturnType<DesktopBridge["getAppBranding"]>;
+  readonly primaryPasteEnabled?: boolean;
+  readonly localEnvironmentEnabled?: boolean;
+  readonly windowFullscreen?: boolean;
+  readonly relayTelemetryEnabled?: boolean;
+  readonly localEnvironmentBootstraps?: ReturnType<DesktopBridge["getLocalEnvironmentBootstraps"]>;
+  readonly initialConnectionCatalogNull?: boolean;
+  readonly initialClientSettings?: ClientSettings | null;
+  readonly hasLegacyLocalStorage?: boolean;
+  readonly systemLocale?: string;
+  readonly preferredSystemLanguages?: readonly string[];
+  readonly onboardingCompletedHint?: boolean;
+  readonly bootPrimaryShellSeedJson?: string;
+}
+
+const PRELOAD_BOOT_ARGUMENT_PREFIX = "--t3code-preload-boot=";
+const preloadBoot: PreloadBootPayload | null = (() => {
+  try {
+    const arg = process.argv.find((entry) => entry.startsWith(PRELOAD_BOOT_ARGUMENT_PREFIX));
+    if (!arg) return null;
+    const parsed: unknown = JSON.parse(arg.slice(PRELOAD_BOOT_ARGUMENT_PREFIX.length));
+    return typeof parsed === "object" && parsed !== null ? (parsed as PreloadBootPayload) : null;
+  } catch {
+    return null;
+  }
+})();
+
 // Runs before any app script reads localStorage. See DesktopLegacyLocalStorage.
-try {
-  const legacyItems: unknown = ipcRenderer.sendSync(IpcChannels.TAKE_LEGACY_LOCAL_STORAGE_CHANNEL);
-  if (typeof legacyItems === "object" && legacyItems !== null) {
-    if (mergeLegacyLocalStorage(window.localStorage, legacyItems as Record<string, string>)) {
-      void ipcRenderer.invoke(IpcChannels.COMPLETE_LEGACY_LOCAL_STORAGE_CHANNEL);
+if (preloadBoot?.hasLegacyLocalStorage !== false) {
+  try {
+    const legacyItems: unknown = ipcRenderer.sendSync(
+      IpcChannels.TAKE_LEGACY_LOCAL_STORAGE_CHANNEL,
+    );
+    if (typeof legacyItems === "object" && legacyItems !== null) {
+      if (mergeLegacyLocalStorage(window.localStorage, legacyItems as Record<string, string>)) {
+        void ipcRenderer.invoke(IpcChannels.COMPLETE_LEGACY_LOCAL_STORAGE_CHANNEL);
+      }
     }
+  } catch {}
+}
+
+// Seed first-pass boot hints from persisted desktop state before renderer scripts execute,
+// while preserving any live localStorage values already written by a previous session.
+try {
+  if (
+    preloadBoot?.onboardingCompletedHint === true &&
+    window.localStorage.getItem("t3code:onboarding-completed-v1") !== "1"
+  ) {
+    window.localStorage.setItem("t3code:onboarding-completed-v1", "1");
+  }
+  if (
+    typeof preloadBoot?.bootPrimaryShellSeedJson === "string" &&
+    preloadBoot.bootPrimaryShellSeedJson.length > 0 &&
+    window.localStorage.getItem("t3code:boot-shell-v1") === null
+  ) {
+    window.localStorage.setItem("t3code:boot-shell-v1", preloadBoot.bootPrimaryShellSeedJson);
+  }
+} catch {}
+
+// Hand off persisted client settings via sessionStorage so the renderer hydrates synchronously on Frame 0.
+try {
+  if (
+    preloadBoot?.initialClientSettings !== null &&
+    typeof preloadBoot?.initialClientSettings === "object" &&
+    window.sessionStorage.getItem("t3code:boot-client-settings-v1") === null
+  ) {
+    window.sessionStorage.setItem(
+      "t3code:boot-client-settings-v1",
+      JSON.stringify(preloadBoot.initialClientSettings),
+    );
   }
 } catch {}
 
@@ -49,11 +114,14 @@ const clientPlatform = process.platform;
 if (clientPlatform === "darwin") {
   // Native buttons ignore Chromium zoom; reserve native points even after reload.
   const syncWindowControlInset = () => {
-    document.documentElement.style.setProperty(
+    document.documentElement?.style.setProperty(
       "--desktop-window-controls-inset",
       `${90 / webFrame.getZoomFactor()}px`,
     );
   };
+  if (document.documentElement) {
+    syncWindowControlInset();
+  }
   window.addEventListener("DOMContentLoaded", syncWindowControlInset, { once: true });
   window.addEventListener("resize", syncWindowControlInset);
 }
@@ -66,15 +134,21 @@ const syncHtmlFullscreen = () => {
     element !== null && element.tagName !== "WEBVIEW",
   );
 };
-// A reload or renderer crash never reports the old document's exit, so each document reports its start.
-syncHtmlFullscreen();
+// A reload or renderer crash never reports the old document's exit, so sync on boot only when
+// the document starts fullscreen or the window was already fullscreen before reload.
+if (document.fullscreenElement !== null || preloadBoot?.windowFullscreen === true) {
+  syncHtmlFullscreen();
+}
 document.addEventListener("fullscreenchange", syncHtmlFullscreen);
 
-let primaryPasteEnabled = true;
-try {
-  primaryPasteEnabled =
-    ipcRenderer.sendSync(IpcChannels.GET_PRIMARY_PASTE_ENABLED_CHANNEL) !== false;
-} catch {}
+let primaryPasteEnabled =
+  typeof preloadBoot?.primaryPasteEnabled === "boolean" ? preloadBoot.primaryPasteEnabled : true;
+if (typeof preloadBoot?.primaryPasteEnabled !== "boolean") {
+  try {
+    primaryPasteEnabled =
+      ipcRenderer.sendSync(IpcChannels.GET_PRIMARY_PASTE_ENABLED_CHANNEL) !== false;
+  } catch {}
+}
 
 if (!primaryPasteEnabled) {
   // Blink pastes the PRIMARY selection on a middle-click mouseup unless it is default-prevented.
@@ -103,22 +177,115 @@ function unwrapEnsureSshEnvironmentResult(result: unknown) {
   return result as Awaited<ReturnType<DesktopBridge["ensureSshEnvironment"]>>;
 }
 
-// Toggling this setting relaunches the app; cache per window to avoid repeated sync IPC.
-let cachedLocalEnvironmentEnabled: boolean | undefined;
+const PRELOAD_STARTED_AT = performance.now();
+const LOCAL_ENVIRONMENT_BOOTSTRAPS_CACHE_TTL_MS = 1_500;
+const LOCAL_ENVIRONMENT_BOOTSTRAPS_EARLY_TTL_MS = 800;
+const LOCAL_ENVIRONMENT_BOOTSTRAPS_EMPTY_TTL_MS = 50;
+
+function localEnvironmentBootstrapsCacheTtlMs(
+  bootstraps: ReturnType<DesktopBridge["getLocalEnvironmentBootstraps"]>,
+): number {
+  if (bootstraps.some((entry) => typeof entry.bootstrapToken === "string")) {
+    return LOCAL_ENVIRONMENT_BOOTSTRAPS_CACHE_TTL_MS;
+  }
+  if (bootstraps.some((entry) => entry.httpBaseUrl !== null)) {
+    return LOCAL_ENVIRONMENT_BOOTSTRAPS_EARLY_TTL_MS;
+  }
+  return 0;
+}
+
+let hasCachedAppBranding = preloadBoot !== null && "branding" in preloadBoot;
+let cachedAppBranding: ReturnType<DesktopBridge["getAppBranding"]> =
+  hasCachedAppBranding && typeof preloadBoot?.branding === "object" && preloadBoot.branding !== null
+    ? preloadBoot.branding
+    : null;
+let cachedRelayTelemetryEnabled: boolean | null =
+  typeof preloadBoot?.relayTelemetryEnabled === "boolean"
+    ? preloadBoot.relayTelemetryEnabled
+    : null;
+let cachedSystemLocale: string | null | undefined =
+  typeof preloadBoot?.systemLocale === "string" ? preloadBoot.systemLocale : undefined;
+let cachedPreferredSystemLanguages: readonly string[] | undefined = Array.isArray(
+  preloadBoot?.preferredSystemLanguages,
+)
+  ? preloadBoot.preferredSystemLanguages.filter((tag): tag is string => typeof tag === "string")
+  : undefined;
+let cachedLocalEnvironmentEnabled: boolean | undefined =
+  typeof preloadBoot?.localEnvironmentEnabled === "boolean"
+    ? preloadBoot.localEnvironmentEnabled
+    : undefined;
+let cachedLocalEnvironmentBootstraps:
+  | ReturnType<DesktopBridge["getLocalEnvironmentBootstraps"]>
+  | undefined = Array.isArray(preloadBoot?.localEnvironmentBootstraps)
+  ? preloadBoot.localEnvironmentBootstraps
+  : undefined;
+let cachedLocalEnvironmentBootstrapsExpiresAt =
+  cachedLocalEnvironmentBootstraps !== undefined
+    ? (() => {
+        const ttlMs = localEnvironmentBootstrapsCacheTtlMs(cachedLocalEnvironmentBootstraps);
+        return ttlMs > 0 ? PRELOAD_STARTED_AT + ttlMs : 0;
+      })()
+    : 0;
+let cachedWindowFullscreenState: boolean | undefined =
+  typeof preloadBoot?.windowFullscreen === "boolean" ? preloadBoot.windowFullscreen : undefined;
+let hasInitialClientSettings = preloadBoot !== null && "initialClientSettings" in preloadBoot;
+let initialClientSettings: ClientSettings | null =
+  hasInitialClientSettings &&
+  (preloadBoot?.initialClientSettings === null ||
+    typeof preloadBoot?.initialClientSettings === "object")
+    ? (preloadBoot.initialClientSettings ?? null)
+    : null;
+let initialConnectionCatalogNull = preloadBoot?.initialConnectionCatalogNull === true;
+
+if (clientPlatform === "darwin") {
+  ipcRenderer.on(
+    IpcChannels.WINDOW_FULLSCREEN_STATE_CHANNEL,
+    (_event: Electron.IpcRendererEvent, fullscreen: unknown) => {
+      if (typeof fullscreen === "boolean") {
+        cachedWindowFullscreenState = fullscreen;
+      }
+    },
+  );
+}
+
+window.addEventListener("languagechange", () => {
+  cachedSystemLocale = undefined;
+  cachedPreferredSystemLanguages = undefined;
+});
+
+const RENDERER_IDLE_COMPACT_EVENT = "t3:renderer-idle-compact";
+const DESKTOP_IDLE_COMPACT_CHANNEL = "t3:desktop:idle-compact";
+window.addEventListener(RENDERER_IDLE_COMPACT_EVENT, () => {
+  try {
+    webFrame.clearCache();
+  } catch {
+    // Ignore environments where Blink memory cache clearing is unavailable.
+  }
+  ipcRenderer.send(DESKTOP_IDLE_COMPACT_CHANNEL);
+});
 
 contextBridge.exposeInMainWorld("desktopBridge", {
   getDatabaseMigrationProgress: () =>
     ipcRenderer.invoke(IpcChannels.GET_DATABASE_MIGRATION_PROGRESS_CHANNEL),
   getAppBranding: () => {
-    const result = ipcRenderer.sendSync(IpcChannels.GET_APP_BRANDING_CHANNEL);
-    if (typeof result !== "object" || result === null) {
-      return null;
+    if (!hasCachedAppBranding) {
+      const result = ipcRenderer.sendSync(IpcChannels.GET_APP_BRANDING_CHANNEL);
+      cachedAppBranding =
+        typeof result === "object" && result !== null
+          ? (result as ReturnType<DesktopBridge["getAppBranding"]>)
+          : null;
+      hasCachedAppBranding = true;
     }
-    return result as ReturnType<DesktopBridge["getAppBranding"]>;
+    return cachedAppBranding;
   },
   getRelayTelemetryEnabled: () => {
-    const enabled = ipcRenderer.sendSync(IpcChannels.GET_RELAY_TELEMETRY_ENABLED_CHANNEL);
-    return enabled === null ? null : enabled === true;
+    if (cachedRelayTelemetryEnabled === null) {
+      const enabled = ipcRenderer.sendSync(IpcChannels.GET_RELAY_TELEMETRY_ENABLED_CHANNEL);
+      if (enabled !== null) {
+        cachedRelayTelemetryEnabled = enabled === true;
+      }
+    }
+    return cachedRelayTelemetryEnabled;
   },
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
   getClientPlatform: () => clientPlatform,
@@ -143,37 +310,90 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   revealWindow: () => ipcRenderer.invoke(IpcChannels.REVEAL_WINDOW_CHANNEL),
   getPrimaryPasteEnabled: () => primaryPasteEnabled,
   getSystemLocale: () => {
-    const result = ipcRenderer.sendSync(IpcChannels.GET_SYSTEM_LOCALE_CHANNEL);
-    return typeof result === "string" ? result : null;
+    if (cachedSystemLocale === undefined) {
+      const result = ipcRenderer.sendSync(IpcChannels.GET_SYSTEM_LOCALE_CHANNEL);
+      cachedSystemLocale = typeof result === "string" ? result : null;
+    }
+    return cachedSystemLocale;
   },
   getPreferredSystemLanguages: () => {
-    const result: unknown = ipcRenderer.sendSync(
-      IpcChannels.GET_PREFERRED_SYSTEM_LANGUAGES_CHANNEL,
-    );
-    return Array.isArray(result) ? result.filter((tag) => typeof tag === "string") : [];
+    if (cachedPreferredSystemLanguages === undefined) {
+      const result: unknown = ipcRenderer.sendSync(
+        IpcChannels.GET_PREFERRED_SYSTEM_LANGUAGES_CHANNEL,
+      );
+      cachedPreferredSystemLanguages = Array.isArray(result)
+        ? result.filter((tag): tag is string => typeof tag === "string")
+        : [];
+    }
+    return cachedPreferredSystemLanguages;
   },
   getLocalEnvironmentBootstraps: () => {
-    const result = ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANNEL);
-    if (!Array.isArray(result)) {
-      return [];
+    const now = performance.now();
+    if (
+      cachedLocalEnvironmentBootstraps !== undefined &&
+      now < cachedLocalEnvironmentBootstrapsExpiresAt
+    ) {
+      return cachedLocalEnvironmentBootstraps;
     }
-    return result as ReturnType<DesktopBridge["getLocalEnvironmentBootstraps"]>;
+    const result = ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANNEL);
+    const bootstraps = Array.isArray(result)
+      ? (result as ReturnType<DesktopBridge["getLocalEnvironmentBootstraps"]>)
+      : [];
+    cachedLocalEnvironmentBootstraps = bootstraps;
+    const ttlMs = localEnvironmentBootstrapsCacheTtlMs(bootstraps);
+    cachedLocalEnvironmentBootstrapsExpiresAt =
+      now + (ttlMs > 0 ? ttlMs : LOCAL_ENVIRONMENT_BOOTSTRAPS_EMPTY_TTL_MS);
+    return bootstraps;
   },
   getLocalEnvironmentBearerToken: () =>
-    ipcRenderer.invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL),
+    ipcRenderer
+      .invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL)
+      .then((token: string) => {
+        // Backend readiness can arrive while an empty bootstrap result is still cached; clear it
+        // immediately so the renderer reads the live local endpoint without waiting for TTL expiry.
+        if (token) {
+          cachedLocalEnvironmentBootstraps = undefined;
+          cachedLocalEnvironmentBootstrapsExpiresAt = 0;
+        }
+        return token;
+      }),
   getLocalEnvironmentEnabled: () => {
-    cachedLocalEnvironmentEnabled ??=
-      ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL) !== false;
+    if (cachedLocalEnvironmentEnabled === undefined) {
+      cachedLocalEnvironmentEnabled =
+        ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL) !== false;
+    }
     return cachedLocalEnvironmentEnabled;
   },
-  setLocalEnvironmentEnabled: (enabled) => {
+  setLocalEnvironmentEnabled: async (enabled) => {
     cachedLocalEnvironmentEnabled = undefined;
-    return ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled);
+    cachedLocalEnvironmentBootstraps = undefined;
+    cachedLocalEnvironmentBootstrapsExpiresAt = 0;
+    try {
+      await ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled);
+    } finally {
+      cachedLocalEnvironmentEnabled = undefined;
+      cachedLocalEnvironmentBootstraps = undefined;
+      cachedLocalEnvironmentBootstrapsExpiresAt = 0;
+    }
   },
   getHostEnvironmentId: () => ipcRenderer.invoke(IpcChannels.GET_HOST_ENVIRONMENT_ID_CHANNEL),
-  getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
-  setClientSettings: (settings) =>
-    ipcRenderer.invoke(IpcChannels.SET_CLIENT_SETTINGS_CHANNEL, settings),
+  getClientSettings: () => {
+    if (hasInitialClientSettings) {
+      hasInitialClientSettings = false;
+      const seeded = initialClientSettings;
+      initialClientSettings = null;
+      return Promise.resolve(seeded);
+    }
+    return ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL);
+  },
+  setClientSettings: (settings) => {
+    hasInitialClientSettings = false;
+    initialClientSettings = null;
+    try {
+      window.sessionStorage.setItem("t3code:boot-client-settings-v1", JSON.stringify(settings));
+    } catch {}
+    return ipcRenderer.invoke(IpcChannels.SET_CLIENT_SETTINGS_CHANNEL, settings);
+  },
   requestSnapShotPermissions: (includeAccessibility) =>
     ipcRenderer.invoke(IpcChannels.REQUEST_SNAP_SHOT_PERMISSIONS_CHANNEL, includeAccessibility),
   getSnapShotState: () => ipcRenderer.invoke(IpcChannels.GET_SNAP_SHOT_STATE_CHANNEL),
@@ -192,12 +412,20 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   dismissSnapShotAnimation: (id) =>
     ipcRenderer.invoke(IpcChannels.DISMISS_SNAP_SHOT_ANIMATION_CHANNEL, id),
   acknowledgeSnapShot: (id) => ipcRenderer.invoke(IpcChannels.ACKNOWLEDGE_SNAP_SHOT_CHANNEL, id),
-  getConnectionCatalog: () => ipcRenderer.invoke(IpcChannels.GET_CONNECTION_CATALOG_CHANNEL),
-  setConnectionCatalog: (catalog, sshTunnelClaim) =>
-    ipcRenderer.invoke(
+  getConnectionCatalog: () => {
+    if (initialConnectionCatalogNull) {
+      initialConnectionCatalogNull = false;
+      return Promise.resolve(null);
+    }
+    return ipcRenderer.invoke(IpcChannels.GET_CONNECTION_CATALOG_CHANNEL);
+  },
+  setConnectionCatalog: (catalog, sshTunnelClaim) => {
+    initialConnectionCatalogNull = false;
+    return ipcRenderer.invoke(
       IpcChannels.SET_CONNECTION_CATALOG_CHANNEL,
       sshTunnelClaim === undefined ? catalog : { catalog, sshTunnelClaim },
-    ),
+    );
+  },
   discoverSshHosts: () => ipcRenderer.invoke(IpcChannels.DISCOVER_SSH_HOSTS_CHANNEL),
   resolveSshHost: (alias) => ipcRenderer.invoke(IpcChannels.RESOLVE_SSH_HOST_CHANNEL, alias),
   ensureSshEnvironment: async (target, options) =>
@@ -281,7 +509,9 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.CHECK_SYSTEM_PERMISSION_CHANNEL, pane),
   appleSpeech: {
     supportedLocales: () =>
-      ipcRenderer.invoke(IpcChannels.APPLE_SPEECH_AVAILABLE_CHANNEL, undefined),
+      clientPlatform !== "darwin"
+        ? Promise.resolve([])
+        : ipcRenderer.invoke(IpcChannels.APPLE_SPEECH_AVAILABLE_CHANNEL, undefined),
     prepare: (locale: string) =>
       ipcRenderer.invoke(IpcChannels.APPLE_SPEECH_PREPARE_CHANNEL, locale),
     transcribe: (input: { locale: string; pcm: Uint8Array }) =>
@@ -334,8 +564,13 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       ipcRenderer.removeListener(IpcChannels.QUIT_SHORTCUT_CHANNEL, wrappedListener);
     };
   },
-  getWindowFullscreenState: () =>
-    ipcRenderer.sendSync(IpcChannels.GET_WINDOW_FULLSCREEN_STATE_CHANNEL) === true,
+  getWindowFullscreenState: () => {
+    if (cachedWindowFullscreenState === undefined) {
+      cachedWindowFullscreenState =
+        ipcRenderer.sendSync(IpcChannels.GET_WINDOW_FULLSCREEN_STATE_CHANNEL) === true;
+    }
+    return cachedWindowFullscreenState;
+  },
   getWindowZoomFactor: () => webFrame.getZoomFactor(),
   onWindowFullscreenStateChange: (listener) => {
     const wrappedListener = (_event: Electron.IpcRendererEvent, fullscreen: unknown) => {

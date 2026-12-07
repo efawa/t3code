@@ -5,6 +5,38 @@ const MAX_FADED_ROWS_PER_UPDATE = 40;
 
 type RowPosition = { top: number; left: number; width: number; height: number };
 
+function collectMotionChildren(
+  parent: HTMLUListElement,
+  exiting: ReadonlyMap<HTMLElement, Animation>,
+): HTMLElement[] {
+  const children: HTMLElement[] = [];
+  for (let index = 0; index < parent.children.length; index += 1) {
+    const node = parent.children[index];
+    if (node instanceof HTMLElement && !exiting.has(node)) {
+      children.push(node);
+    }
+  }
+  return children;
+}
+
+function sameElementOrder(
+  previous: readonly HTMLElement[] | null,
+  next: readonly HTMLElement[],
+): boolean {
+  if (previous === null || previous.length !== next.length) return false;
+  for (let index = 0; index < next.length; index += 1) {
+    if (previous[index] !== next[index]) return false;
+  }
+  return true;
+}
+
+function hasThreadRow(children: readonly HTMLElement[]): boolean {
+  for (let index = 0; index < children.length; index += 1) {
+    if (children[index]!.hasAttribute("data-thread-item")) return true;
+  }
+  return false;
+}
+
 function progress(animation: Animation) {
   return animation.playState === "finished"
     ? 1
@@ -14,6 +46,9 @@ function progress(animation: Animation) {
 /** Position the list so all direct children's offsetTop share an origin. */
 export function createSidebarListMotion(parent: HTMLUListElement) {
   let positions: Map<HTMLElement, RowPosition> | null = null;
+  let prevChildren: HTMLElement[] | null = null;
+  let hadThreadRows = false;
+  let baselineFrame: number | null = null;
   let disposed = false;
   const reducedMotion = parent.ownerDocument.defaultView?.matchMedia(
     "(prefers-reduced-motion: reduce)",
@@ -107,15 +142,63 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
     );
   };
 
+  const cancelBaselineFrame = () => {
+    if (baselineFrame !== null) {
+      cancelAnimationFrame(baselineFrame);
+      baselineFrame = null;
+    }
+  };
   const cancel = (node: HTMLElement) => {
     running.get(node)?.animation.cancel();
     running.delete(node);
   };
   const suspend = () => {
+    cancelBaselineFrame();
     for (const node of running.keys()) cancel(node);
     clearFades();
     positions = null;
+    prevChildren = null;
+    hadThreadRows = false;
     released = null;
+  };
+  const captureBaseline = () => {
+    if (disposed) return;
+    if (parent.getClientRects().length === 0) {
+      suspend();
+      return;
+    }
+    trimReleasePadding();
+    const children = collectMotionChildren(parent, exiting);
+    if (children.length === 0) {
+      positions = null;
+      prevChildren = children;
+      if (scroller !== null) scrollTop = scroller.scrollTop;
+      return;
+    }
+    const next = new Map<HTMLElement, RowPosition>();
+    for (const node of children) {
+      next.set(node, {
+        top: node.offsetTop,
+        left: node.offsetLeft,
+        width: node.offsetWidth,
+        height: node.offsetHeight,
+      });
+    }
+    positions = next;
+    prevChildren = children;
+    if (hasThreadRow(children)) hadThreadRows = true;
+    if (scroller !== null) scrollTop = scroller.scrollTop;
+  };
+  const scheduleBaseline = () => {
+    if (disposed || baselineFrame !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      baselineFrame = requestAnimationFrame(() => {
+        baselineFrame = null;
+        captureBaseline();
+      });
+    } else {
+      captureBaseline();
+    }
   };
   const move = (node: HTMLElement, offset: number) => {
     cancel(node);
@@ -139,6 +222,36 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
   return {
     update(animate: boolean) {
       if (disposed) return;
+      const children = collectMotionChildren(parent, exiting);
+      const nextHasThreadRows = hasThreadRow(children);
+      // Skip layout reads when no drag release is pending and direct children + order are unchanged.
+      if (released === null && sameElementOrder(prevChildren, children)) {
+        if (!animate) {
+          for (const node of running.keys()) cancel(node);
+          clearFades();
+        }
+        if (positions === null && children.length > 0 && !reducedMotion?.matches) {
+          scheduleBaseline();
+        }
+        return;
+      }
+      // Record baseline without entrance fades on mount, empty-to-populated, or first thread hydration.
+      const isInitialHydration =
+        positions === null || positions.size === 0 || (!hadThreadRows && nextHasThreadRows);
+      if (released === null && (!animate || isInitialHydration || reducedMotion?.matches)) {
+        for (const node of running.keys()) cancel(node);
+        clearFades();
+        trimReleasePadding();
+        positions = null;
+        prevChildren = children;
+        if (children.length > 0 && !reducedMotion?.matches) {
+          scheduleBaseline();
+        } else {
+          cancelBaselineFrame();
+        }
+        return;
+      }
+      cancelBaselineFrame();
       // A hidden list (the closed narrow sheet stays mounted) reports zero
       // offsets, which would make the first pass after it opens animate every row.
       if (parent.getClientRects().length === 0) {
@@ -152,19 +265,15 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
         if (missing > 0) setReleasePadding(releasePadding + missing);
         scroller.scrollTop = released.scrollTop;
       } else trimReleasePadding();
-      const next = new Map(
-        Array.from(parent.children)
-          .filter((node): node is HTMLElement => node instanceof HTMLElement && !exiting.has(node))
-          .map((node) => [
-            node,
-            {
-              top: node.offsetTop,
-              left: node.offsetLeft,
-              width: node.offsetWidth,
-              height: node.offsetHeight,
-            },
-          ]),
-      );
+      const next = new Map<HTMLElement, RowPosition>();
+      for (const node of children) {
+        next.set(node, {
+          top: node.offsetTop,
+          left: node.offsetLeft,
+          width: node.offsetWidth,
+          height: node.offsetHeight,
+        });
+      }
       let fadeCount = 0;
       if (positions !== null) {
         for (const [node, position] of positions) {
@@ -177,6 +286,7 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
       const shouldAnimate =
         animate &&
         positions !== null &&
+        positions.size > 0 &&
         !reducedMotion?.matches &&
         fadeCount <= MAX_FADED_ROWS_PER_UPDATE;
       // A removal near the bottom shrinks the list and the browser clamps scrollTop, moving
@@ -266,7 +376,9 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
         }
         released = null;
       }
-      positions = next;
+      positions = next.size > 0 ? next : null;
+      prevChildren = children;
+      if (nextHasThreadRows) hadThreadRows = true;
       if (scroller !== null) scrollTop = scroller.scrollTop;
     },
     release(labelHeight: number) {

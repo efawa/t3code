@@ -68,6 +68,11 @@ import {
   toBranchActionErrorMessage,
 } from "./BranchToolbar.logic";
 import {
+  recallCheckoutBranch,
+  rememberCheckoutBranch,
+  rememberCheckoutIsRepo,
+} from "./ChatView.logic";
+import {
   ThreadPullRequestBadgeControl,
   resolveDisplayedThreadPr,
   useThreadDisplayedPullRequest,
@@ -104,6 +109,8 @@ interface BranchToolbarBranchSelectorProps {
 }
 
 const WORKTREE_CHANGE_BLOCKED_MESSAGE = msg("Stop the current turn to switch worktrees.");
+const EMPTY_PICKER_ITEMS: string[] = [];
+const EMPTY_BRANCH_MAP = new Map<string, VcsRef>();
 
 // Both branch pickers for a draft share the latest selection.
 const latestDraftPicks = new Map<DraftId, { token: symbol; stop: () => void }>();
@@ -296,9 +303,12 @@ export function BranchToolbarBranchSelector({
     messages,
   );
   const refs = branchRefState.refs;
-  const branchByName = new Map(refs.map((refName) => [refName.name, refName] as const));
+  const branchByName =
+    refs.length === 0
+      ? EMPTY_BRANCH_MAP
+      : new Map(refs.map((refName) => [refName.name, refName] as const));
   const normalizedBranchQuery = trimmedBranchQuery.toLowerCase();
-  const prReference = parsePullRequestReference(trimmedBranchQuery);
+  const prReference = isBranchMenuOpen ? parsePullRequestReference(trimmedBranchQuery) : null;
   const isSelectingWorktreeBase =
     effectiveEnvMode === "worktree" && !envLocked && !activeWorktreePath;
   const isWorktreeChangeBlockedForRef = (refName: VcsRef) =>
@@ -320,20 +330,25 @@ export function BranchToolbarBranchSelector({
       ? `__checkout_pull_request__:${prReference}`
       : null;
   const canCreateBranch =
-    canChangeThreadBranch && !isSelectingWorktreeBase && trimmedBranchQuery.length > 0;
-  const newRefName = sanitizeNewRefName(trimmedBranchQuery);
-  const hasExactBranchMatch = branchByName.has(newRefName);
+    isBranchMenuOpen &&
+    canChangeThreadBranch &&
+    !isSelectingWorktreeBase &&
+    trimmedBranchQuery.length > 0;
+  const newRefName = canCreateBranch ? sanitizeNewRefName(trimmedBranchQuery) : "";
+  const hasExactBranchMatch = canCreateBranch && branchByName.has(newRefName);
   const createBranchItemValue = canCreateBranch
     ? `__create_new_branch__:${trimmedBranchQuery}`
     : null;
   const pickerCreateBranchItemValue = hasExactBranchMatch ? null : createBranchItemValue;
-  const branchPickerItems = [
-    ...(checkoutPullRequestItemValue ? [checkoutPullRequestItemValue] : []),
-    ...refs.map((refName) => refName.name),
-    ...(pickerCreateBranchItemValue ? [pickerCreateBranchItemValue] : []),
-  ];
+  const branchPickerItems = isBranchMenuOpen
+    ? [
+        ...(checkoutPullRequestItemValue ? [checkoutPullRequestItemValue] : []),
+        ...refs.map((refName) => refName.name),
+        ...(pickerCreateBranchItemValue ? [pickerCreateBranchItemValue] : []),
+      ]
+    : EMPTY_PICKER_ITEMS;
   const filteredBranchPickerItems =
-    normalizedBranchQuery.length === 0
+    !isBranchMenuOpen || normalizedBranchQuery.length === 0
       ? branchPickerItems
       : branchPickerItems.filter((itemValue) =>
           shouldIncludeBranchPickerItem({
@@ -347,9 +362,12 @@ export function BranchToolbarBranchSelector({
     branchRefState.data?.nextCursor !== null && branchRefState.data?.nextCursor !== undefined;
   const isFetchingNextPage = branchRefState.isFetchingNextPage;
   const isInitialBranchesLoadPending = branchRefState.isPending && branchRefState.data === null;
-  const currentGitBranch = branchStatusQuery.data?.isRepo
-    ? branchStatusQuery.data.refName
-    : refs.find((refName) => refName.current)?.name;
+  const currentGitBranch = branchStatusQuery.data
+    ? branchStatusQuery.data.isRepo
+      ? branchStatusQuery.data.refName
+      : refs.find((refName) => refName.current)?.name
+    : (refs.find((refName) => refName.current)?.name ??
+      recallCheckoutBranch(environmentId, branchCwd));
   const sourceControlPresentation = getSourceControlPresentation(
     branchStatusQuery.data?.sourceControlProvider,
   );
@@ -582,6 +600,7 @@ export function BranchToolbarBranchSelector({
           ? (checkoutResult.value.refName ?? selectedBranchName)
           : selectedBranchName;
         pickerCheckouts.set(checkoutKey, nextBranchName);
+        rememberCheckoutBranch(environmentId, selectionTarget.checkoutCwd, nextBranchName);
         const movesCheckout = selectionTarget.checkoutCwd !== branchCwd;
         let hold: BranchHold | null = null;
         const applied =
@@ -656,6 +675,7 @@ export function BranchToolbarBranchSelector({
       if (createBranchResult._tag === "Success") {
         const nextBranchName = createBranchResult.value.refName;
         pickerCheckouts.set(checkoutKey, nextBranchName);
+        rememberCheckoutBranch(environmentId, branchCwd, nextBranchName);
         const applied =
           (hasServerThread || isCurrentPick()) &&
           setThreadBranch(nextBranchName, activeWorktreePath);
@@ -699,8 +719,19 @@ export function BranchToolbarBranchSelector({
   useEffect(() => {
     if (projectCloneDone) refreshStaleRefs();
   }, [projectCloneDone]);
+  const liveBranchIsRepo = branchStatusQuery.data?.isRepo;
+  const liveBranchRefName = branchStatusQuery.data?.refName;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists live checkout branch hints so cold boot renders the branch before VCS status connects
+  useEffect(() => {
+    if (branchCwd === null || liveBranchIsRepo === undefined) return;
+    if (liveBranchIsRepo) {
+      rememberCheckoutBranch(environmentId, branchCwd, liveBranchRefName ?? null);
+    } else {
+      rememberCheckoutIsRepo(environmentId, branchCwd, false);
+    }
+  }, [branchCwd, environmentId, liveBranchIsRepo, liveBranchRefName]);
   // A checkout made outside T3 Code, such as a clone finishing, leaves refs listed before it.
-  const statusBranch = branchStatusQuery.data?.refName ?? null;
+  const statusBranch = liveBranchRefName ?? null;
   const refreshRefsMissingStatusBranch = useEffectEvent((branch: string | null) => {
     if (branch === null || branchCwd === null) return;
     // Kept until the checkout reports another branch, so every selector on it skips the refresh.
@@ -905,7 +936,7 @@ export function BranchToolbarBranchSelector({
       statusText={branchStatusText}
       isLoadingRefs={branchRefState.isLoadingFirstPage}
       notice={
-        refs.some((refName) => isWorktreeChangeBlockedForRef(refName))
+        isBranchMenuOpen && refs.some((refName) => isWorktreeChangeBlockedForRef(refName))
           ? messages(WORKTREE_CHANGE_BLOCKED_MESSAGE)
           : null
       }

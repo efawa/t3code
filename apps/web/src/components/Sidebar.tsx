@@ -96,6 +96,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
 import { type AnyRouter, type HistoryState, useMatches, useRouter } from "@tanstack/react-router";
 
 import {
@@ -163,6 +164,7 @@ import {
 import {
   readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
+  useAllEnvironmentShellsBootstrapped,
   useDelegatedUnderParent,
   useProjects,
   useServerConfigs,
@@ -174,6 +176,7 @@ import { environmentProjects } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { useThreadSearch } from "../state/queries";
+import { useTerminalLabelsByThreadKey } from "../state/terminalSessions";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
 import {
   readEnvironmentScope,
@@ -274,7 +277,16 @@ import {
 } from "./ui/combobox";
 import { SidebarContent, SidebarGroup, useSidebarMobile } from "./ui/sidebar";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
-import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
+import { isAppModalPage, isSidebarUtilityPage } from "./sidebar/mainAppLocation";
+import {
+  cancelDeferredRouterNavigation,
+  clearPendingThreadNavigation,
+  commitPendingThreadNavigation,
+  getPendingThreadNavigationId,
+  schedulePostPaintRouterNavigation,
+  threadRouteTargetKey,
+} from "./optimisticThreadNavigation";
+import { isPlainEditableKeyDown } from "../lib/editableFocus";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { SidebarHeaderIconButton, SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { TooltipScrollDismissArea } from "./ui/tooltip";
@@ -294,7 +306,6 @@ import {
 import {
   draftTerminalLabel,
   SidebarDraftBlock,
-  useDraftTerminalLabels,
   useSidebarDrafts,
 } from "./sidebar/SidebarDraftBlock";
 import {
@@ -365,8 +376,16 @@ export const sidebarProviderEntriesAtom = Atom.make((get) => {
 }).pipe(Atom.withLabel("sidebar-provider-entries"));
 
 const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map();
+const EMPTY_STRING_MAP: ReadonlyMap<string, string> = new Map();
+const DEFAULT_DND_COLLISION_DETECTION = createSidebarCollisionDetection(() => true);
+const EMPTY_DND_COLLISION_DETECTION = createSidebarCollisionDetection(() => false);
 const EMPTY_THREADS: readonly EnvironmentThreadShell[] = [];
 const EMPTY_DRAFT_IDS: readonly DraftId[] = [];
+const EMPTY_SEARCH_KEYS: readonly string[] = [];
+const EMPTY_SEARCH_MATCH_BY_KEY: ReadonlyMap<
+  string,
+  ReturnType<typeof useThreadSearch>["matches"][number]
+> = new Map();
 
 const REVEAL_ROW_CLASS_NAME =
   "flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default";
@@ -472,7 +491,11 @@ function useSidebarThreads(input: {
     inboxReturns.subscribe,
     inboxReturns.getSnapshot,
   );
-  const nowMinute = useNowMinute();
+  // Only subscribe to the minute clock when a thread can actually change shelf on a timer.
+  const needsMinutePartitionTick = threads.some(
+    (thread) => thread.snoozedUntil != null || (workingShelfEnabled && thread.latestRun === null),
+  );
+  const nowMinute = useNowMinute(needsMinutePartitionTick);
   // Minute-quantized clocks would delay second-precise snooze wakes by up to a minute.
   const snoozeWakeClock = useSnoozeWakeClock(threads);
   const [settledShelfExpanded, setSettledShelfExpanded] = useLocalStorage(
@@ -1038,8 +1061,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     select: (matches) =>
       matches.find((match) => isSidebarUtilityPage(match.pathname))?.pathname ?? null,
   });
-  const routeDraftThread = useComposerDraftStore((store) =>
-    routeTarget?.kind === "draft" ? store.getDraftSession(routeTarget.draftId) : null,
+  const routeDraftPromotedTo = useComposerDraftStore((store) =>
+    routeTarget?.kind === "draft"
+      ? (store.getDraftSession(routeTarget.draftId)?.promotedTo ?? null)
+      : null,
   );
   const routeDraftRedirect = useComposerDraftStore((store) =>
     routeTarget?.kind === "draft" ? store.getPromotedDraftRedirect(routeTarget.draftId) : null,
@@ -1053,6 +1078,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     { open: false, query: "" },
   );
   const projectScopeFilter = useComboboxFilter();
+  const allEnvironmentShellsBootstrapped = useAllEnvironmentShellsBootstrapped();
   const allProjectSnapshotsReady = useAllEnvironmentProjectSnapshotsReady();
   const allProjectConfigsReady = useAtomValue(environmentProjects.projectConfigsReadyAtom);
   // Safari may click after Ctrl+click opens settings; suppress that selection until the picker reopens.
@@ -1116,7 +1142,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
   const routeThreadRef = resolveActiveThreadRouteRef(
     routeTarget,
-    routeDraftThread,
+    routeDraftPromotedTo
+      ? {
+          environmentId: routeDraftPromotedTo.environmentId,
+          threadId: routeDraftPromotedTo.threadId,
+          promotedTo: routeDraftPromotedTo,
+        }
+      : null,
     routeDraftRedirect,
   );
   const routeThreadKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : null;
@@ -1171,7 +1203,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
-  const routeKeyInPlace = routeDraftThread?.promotedTo != null;
+  const routeKeyInPlace = routeDraftPromotedTo !== null;
   // An unsent draft or a utility page such as Pull Requests lists no row but is
   // still a route, so returning to the previous thread counts as a new route;
   // null is left for Settings' gap.
@@ -1266,7 +1298,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : { environmentLabels: searchEnvironmentLabels }),
   });
   const routeDraftIdForRows = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
-  const draftTerminalLabels = useDraftTerminalLabels();
+  // Read connected terminal labels directly so adding an empty draft on Ctrl+N does not re-render Sidebar.
+  const draftTerminalLabels = useTerminalLabelsByThreadKey(connectedEnvironmentIds);
 
   const openProjectSettings = useStableCallback(
     (projectGroup: SidebarProjectSnapshot, projectRef?: ScopedProjectRef) => {
@@ -1420,9 +1453,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Ranked across environments as the palette ranks them, so one
   // environment's list does not sit above another's better matches; rows
   // lock in place once multi-environment responses settle or the user navigates.
+  const [shownMessageOrder, setShownMessageOrder] = useState<ShownOrder | null>(null);
+  if (!isSearchingThreads && shownMessageOrder !== null) {
+    setShownMessageOrder(null);
+  }
   const searchCandidates = isSearchingThreads
     ? filterSearchableThreads(searchableThreads)
-    : searchableThreads;
+    : EMPTY_THREADS;
   const searchProjectTitleOf = (thread: EnvironmentThreadShell) => {
     const project = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
     return project && !project.isScratch ? project.title : null;
@@ -1432,7 +1469,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       ? (thread: EnvironmentThreadShell) => environmentLabelById.get(thread.environmentId) ?? null
       : undefined;
   const threadByMatchKey =
-    threadSearch.matches.length === 0
+    !isSearchingThreads || threadSearch.matches.length === 0
       ? null
       : new Map(
           searchCandidates.map((thread) => [
@@ -1461,49 +1498,70 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           // A list filter, as on mobile: a pick would move rows unexplained.
           { picks: false },
         );
-  const serverMatchByKey = new Map(
-    rankedServerMatches.map((match) => [threadSearchMatchKey(match), match] as const),
-  );
-  const [shownMessageOrder, setShownMessageOrder] = useState<ShownOrder | null>(null);
-  const messageOrder = nextShownOrder(
-    shownMessageOrder,
-    threadSearch.query,
-    [...serverMatchByKey.keys()],
-    Number.POSITIVE_INFINITY,
-    { locked: searchHighlightKey !== null || threadSearch.isSettled },
-  );
-  if (messageOrder !== shownMessageOrder) setShownMessageOrder(messageOrder);
-  const { titleMatches: threadTitleResults, contentMatches: threadContentResults } =
-    searchThreadList(searchCandidates, threadSearchQuery, new Set(messageOrder.keys), undefined, {
-      projectTitleOf: searchProjectTitleOf,
-      ...(searchEnvironmentLabelOf === undefined
-        ? {}
-        : { environmentLabelOf: searchEnvironmentLabelOf }),
-      // Keep the unvirtualized sidebar search list bounded when a query matches a large project name.
-      titleLimit: 50,
-    });
-  const threadSearchResults = [...threadTitleResults, ...threadContentResults];
+  const serverMatchByKey =
+    rankedServerMatches.length === 0
+      ? EMPTY_SEARCH_MATCH_BY_KEY
+      : new Map(rankedServerMatches.map((match) => [threadSearchMatchKey(match), match] as const));
+  const messageOrder = isSearchingThreads
+    ? nextShownOrder(
+        shownMessageOrder,
+        threadSearch.query,
+        [...serverMatchByKey.keys()],
+        Number.POSITIVE_INFINITY,
+        { locked: searchHighlightKey !== null || threadSearch.isSettled },
+      )
+    : null;
+  if (isSearchingThreads && messageOrder !== shownMessageOrder) {
+    setShownMessageOrder(messageOrder);
+  }
+  const searchListResult = isSearchingThreads
+    ? searchThreadList(
+        searchCandidates,
+        threadSearchQuery,
+        new Set(messageOrder?.keys ?? EMPTY_SEARCH_KEYS),
+        undefined,
+        {
+          projectTitleOf: searchProjectTitleOf,
+          ...(searchEnvironmentLabelOf === undefined
+            ? {}
+            : { environmentLabelOf: searchEnvironmentLabelOf }),
+          // Keep the unvirtualized sidebar search list bounded when a query matches a large project name.
+          titleLimit: 50,
+        },
+      )
+    : null;
+  const threadSearchResults = searchListResult
+    ? [...searchListResult.titleMatches, ...searchListResult.contentMatches]
+    : EMPTY_THREADS;
   // Only rows listed for their messages show one, and open find on it.
-  const threadSearchMatchByKey = new Map(
-    threadContentResults.flatMap((thread) => {
-      const key = threadSearchMatchKey({
-        environmentId: thread.environmentId,
-        threadId: thread.id,
-      });
-      const match = serverMatchByKey.get(key);
-      return match ? [[key, match] as const] : [];
-    }),
-  );
-  const threadSearchResultKeys = threadSearchResults.map((thread) =>
-    scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-  );
+  const threadSearchMatchByKey =
+    searchListResult && searchListResult.contentMatches.length > 0
+      ? new Map(
+          searchListResult.contentMatches.flatMap((thread) => {
+            const key = threadSearchMatchKey({
+              environmentId: thread.environmentId,
+              threadId: thread.id,
+            });
+            const match = serverMatchByKey.get(key);
+            return match ? [[key, match] as const] : [];
+          }),
+        )
+      : EMPTY_SEARCH_MATCH_BY_KEY;
+  const threadSearchResultKeys =
+    threadSearchResults.length === 0
+      ? EMPTY_SEARCH_KEYS
+      : threadSearchResults.map((thread) =>
+          scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+        );
 
   // The highlight follows its thread, so rows that arrive late do not move
   // it under Enter; a new query starts at the top.
   const searchHighlightIndex =
-    searchHighlightKey === null ? 0 : threadSearchResultKeys.indexOf(searchHighlightKey);
+    !isSearchingThreads || searchHighlightKey === null
+      ? 0
+      : threadSearchResultKeys.indexOf(searchHighlightKey);
   const activeSearchResultIndex = Math.max(0, searchHighlightIndex);
-  if (searchHighlightIndex < 0 && !scrollActiveSearchResult) {
+  if (isSearchingThreads && searchHighlightIndex < 0 && !scrollActiveSearchResult) {
     setScrollActiveSearchResult(true);
   }
   const setActiveSearchResultIndex = (index: number | ((index: number) => number)) =>
@@ -1537,7 +1595,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const routeDraftRowKey = `draft:${routeDraftIdForRows}`;
   const routeRowKey = draftIdByRowKey.has(routeDraftRowKey) ? routeDraftRowKey : routeRowThreadKey;
 
+  const showJumpHints = useThreadJumpHintsVisible(keybindings, routeThreadRef);
   const jumpLabelByKey = (() => {
+    if (!showJumpHints) return EMPTY_STRING_MAP;
     const mapping = new Map<string, string>();
     for (const [index, rowKey] of orderedRowKeys.entries()) {
       const jumpCommand = threadJumpCommandForIndex(index);
@@ -1555,12 +1615,54 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (isMobile) {
       setOpenMobile(false);
     }
+    cancelDeferredRouterNavigation();
+    if (state === undefined && !isAppModalPage(router.state.location.pathname)) {
+      const currentTarget = resolveThreadRouteTarget(
+        router.state.matches[router.state.matches.length - 1]?.params ?? {},
+      );
+      const targetShell = readThreadShell(threadRef);
+      if (currentTarget !== null && targetShell !== null && targetShell.deletedAt == null) {
+        const fromRouteKey = threadRouteTargetKey(currentTarget);
+        const nextTarget = { kind: "server", threadRef } as const;
+        if (fromRouteKey === threadRouteTargetKey(nextTarget)) {
+          if (
+            getPendingThreadNavigationId() !== null ||
+            useComposerDraftStore.getState().pendingDraftNavigation !== null
+          ) {
+            flushSync(() => {
+              clearPendingThreadNavigation();
+              useComposerDraftStore.getState().clearPendingDraftNavigation?.();
+            });
+          }
+          return Promise.resolve();
+        }
+        const navigationId = commitPendingThreadNavigation({
+          fromRouteKey,
+          target: nextTarget,
+          beforeCommit: () => {
+            useComposerDraftStore.getState().clearPendingDraftNavigation?.();
+          },
+        });
+        return schedulePostPaintRouterNavigation(() => {
+          if (getPendingThreadNavigationId() !== navigationId) return;
+          return Promise.resolve(
+            router.navigate({
+              to: "/$environmentId/$threadId",
+              params: buildThreadRouteParams(threadRef),
+            }),
+          ).finally(() => {
+            clearPendingThreadNavigation(navigationId);
+          });
+        });
+      }
+    }
     return router.navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(threadRef),
       ...(state ? { state } : {}),
     });
   };
+  const navigateToThreadStable = useStableCallback(navigateToThread);
 
   const handleThreadFileDrop = async (threadRef: ScopedThreadRef, files: File[]) => {
     const landedBefore =
@@ -1595,11 +1697,53 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     unsubscribeCommit();
     unsubscribeBlocked();
   };
+  const handleThreadFileDropStable = useStableCallback(handleThreadFileDrop);
 
   const navigateToDraft = (draftId: DraftId) => {
-    clearSelection();
+    if (useThreadSelectionStore.getState().selectedThreadKeys.size > 0) {
+      clearSelection();
+    }
     if (isMobile) {
       setOpenMobile(false);
+    }
+    cancelDeferredRouterNavigation();
+    if (!isAppModalPage(router.state.location.pathname)) {
+      const currentTarget = resolveThreadRouteTarget(
+        router.state.matches[router.state.matches.length - 1]?.params ?? {},
+      );
+      const draftSession = useComposerDraftStore.getState().getDraftSession(draftId);
+      if (currentTarget !== null && draftSession !== null) {
+        const fromRouteKey = threadRouteTargetKey(currentTarget);
+        const nextTarget = { kind: "draft", draftId } as const;
+        if (fromRouteKey === threadRouteTargetKey(nextTarget)) {
+          if (
+            getPendingThreadNavigationId() !== null ||
+            useComposerDraftStore.getState().pendingDraftNavigation !== null
+          ) {
+            flushSync(() => {
+              clearPendingThreadNavigation();
+              useComposerDraftStore.getState().clearPendingDraftNavigation?.();
+            });
+          }
+          return;
+        }
+        const navigationId = commitPendingThreadNavigation({
+          fromRouteKey,
+          target: nextTarget,
+          beforeCommit: () => {
+            useComposerDraftStore.getState().clearPendingDraftNavigation?.();
+          },
+        });
+        void schedulePostPaintRouterNavigation(() => {
+          if (getPendingThreadNavigationId() !== navigationId) return;
+          return Promise.resolve(
+            router.navigate({ to: "/draft/$draftId", params: { draftId } }),
+          ).finally(() => {
+            clearPendingThreadNavigation(navigationId);
+          });
+        });
+        return;
+      }
     }
     void router.navigate({ to: "/draft/$draftId", params: { draftId } });
   };
@@ -1657,6 +1801,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     renamingOriginalTitleRef.current = title;
   });
   const cancelThreadRename = () => setRenamingThreadRef(null);
+  const cancelThreadRenameStable = useStableCallback(cancelThreadRename);
   const commitThreadRename = (threadRef: ScopedThreadRef, title: string) => {
     const originalTitle = renamingOriginalTitleRef.current;
     void (async () => {
@@ -1684,6 +1829,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
     })();
   };
+  const commitThreadRenameStable = useStableCallback(commitThreadRename);
 
   const readOpensPullRequestsInRightPanel = useStableCallback(() => routeThreadRef !== null);
   const handleThreadClick = (event: ReactMouseEvent, threadRef: ScopedThreadRef) => {
@@ -1832,6 +1978,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
     })();
   };
+  const attemptUnsettleStable = useStableCallback(attemptUnsettle);
   const attemptUnsnooze = (threadRef: ScopedThreadRef) => {
     void (async () => {
       const result = await unsnoozeThread(threadRef);
@@ -1847,6 +1994,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
     })();
   };
+  const attemptUnsnoozeStable = useStableCallback(attemptUnsnooze);
   const restrictBelowPins: Modifier = (args) =>
     restrictBelowSidebarLabel(args, dragLabelOffsetRef.current);
   const dndModifiers = [
@@ -2074,6 +2222,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
     })();
   };
+  const attemptUnpinStable = useStableCallback(attemptUnpin);
 
   const handleThreadDragStart = (event: DragStartEvent) => {
     const activeKey = String(event.active.id);
@@ -2120,6 +2269,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const hasProjectFolders = projectFolders !== null && projectFolders.length > 0;
   // Subscribe to draft content only when an otherwise empty sidebar could toggle its empty state.
   const canShowEmptyState =
+    allEnvironmentShellsBootstrapped &&
     !isSearchingThreads &&
     !hasProjectFolders &&
     pinnedThreads.length + activeThreads.length + workingThreads.length + snoozedThreads.length ===
@@ -2201,7 +2351,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       cancelThreadDrag();
     }
   }, [cancelThreadDrag, dragState, sidebarListItems]);
-  // Only order, section, or draft changes need layout reads and motion.
+  // Only order, section, or rendered draft row changes need layout reads and motion.
   const listMotionLayoutKey = [
     sidebarListItemsKey,
     projectFolders
@@ -2272,9 +2422,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const dragActivationY = dragState?.activationY;
   const dndCollisionDetection = (() => {
     if (draggedThreadKey === undefined || draggedFromSection === undefined)
-      return createSidebarCollisionDetection(() => true);
+      return DEFAULT_DND_COLLISION_DETECTION;
     const source = threadByKey.get(draggedThreadKey);
-    if (source === undefined) return createSidebarCollisionDetection(() => false);
+    if (source === undefined) return EMPTY_DND_COLLISION_DETECTION;
     return createSidebarCollisionDetection(
       (id) => {
         const target = resolveSidebarDropTarget(sidebarListItems, draggedThreadKey, id);
@@ -3166,9 +3316,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       handleThreadContextMenu(threadRef, position, source, true),
   );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to window keydown for thread navigation shortcuts using the current thread list
-  useEffect(() => {
-    const onWindowKeyDown = (event: KeyboardEvent, capture: boolean) => {
+  const onWindowThreadShortcutKeyDownStable = useStableCallback(
+    (event: KeyboardEvent, capture: boolean) => {
+      if (isPlainEditableKeyDown(event)) return;
       if (event.defaultPrevented || event.repeat || isCommandPaletteOpen() || isModelPickerOpen()) {
         return;
       }
@@ -3211,27 +3361,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
       if (jumpIndex === null) return;
       navigateToRowKey(orderedRowKeys[jumpIndex] ?? null);
-    };
-    const onCaptureKeyDown = (event: KeyboardEvent) => onWindowKeyDown(event, true);
-    const onBubbleKeyDown = (event: KeyboardEvent) => onWindowKeyDown(event, false);
+    },
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to window keydown for thread navigation shortcuts using the current thread list
+  useEffect(() => {
+    const onCaptureKeyDown = (event: KeyboardEvent) =>
+      onWindowThreadShortcutKeyDownStable(event, true);
+    const onBubbleKeyDown = (event: KeyboardEvent) =>
+      onWindowThreadShortcutKeyDownStable(event, false);
     window.addEventListener("keydown", onCaptureKeyDown, true);
     window.addEventListener("keydown", onBubbleKeyDown);
     return () => {
       window.removeEventListener("keydown", onCaptureKeyDown, true);
       window.removeEventListener("keydown", onBubbleKeyDown);
     };
-  }, [
-    draftIdByRowKey,
-    keybindings,
-    navigateToDraft,
-    navigateToThread,
-    orderedRowKeys,
-    routeRowKey,
-    routeThreadRef,
-    threadByKey,
-  ]);
+  }, [onWindowThreadShortcutKeyDownStable]);
 
-  const showJumpHints = useThreadJumpHintsVisible(keybindings, routeThreadRef);
   const draftJumpLabelById = showJumpHints
     ? new Map(
         listedDraftIds.flatMap((id) => {
@@ -3805,22 +3950,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           }
                           timestampFormat={timestampFormat}
                           onThreadClick={handleThreadClickStable}
-                          onThreadActivate={navigateToThread}
+                          onThreadActivate={navigateToThreadStable}
                           onStartRename={startThreadRename}
                           onRenameTitleChange={setRenamingTitle}
-                          onCommitRename={commitThreadRename}
-                          onCancelRename={cancelThreadRename}
+                          onCommitRename={commitThreadRenameStable}
+                          onCancelRename={cancelThreadRenameStable}
                           isRenaming={renamingThreadKey === threadKey}
                           renamingTitle={renamingThreadKey === threadKey ? renamingTitle : ""}
                           onContextMenu={handleThreadContextMenu}
                           onSettle={attemptSettleStable}
                           onActionSweepStart={startActionSweep}
-                          onUnsettle={attemptUnsettle}
+                          onUnsettle={attemptUnsettleStable}
                           onSnooze={attemptSnooze}
-                          onUnsnooze={attemptUnsnooze}
-                          onUnpin={attemptUnpin}
+                          onUnsnooze={attemptUnsnoozeStable}
+                          onUnpin={attemptUnpinStable}
                           onAcknowledgeWoke={acknowledgeWoke}
-                          onFileDropThreads={handleThreadFileDrop}
+                          onFileDropThreads={handleThreadFileDropStable}
                         />
                       );
                     };

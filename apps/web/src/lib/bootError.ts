@@ -259,10 +259,13 @@ function mountUpdateButton(
 
 export function showBootError(error: unknown) {
   console.error("T3 Code failed to start.", error);
-  const bootShell = document.getElementById("boot-shell");
-  if (!bootShell) return;
-
   const bridge = window.desktopBridge;
+  const bootShell = document.getElementById("boot-shell");
+  if (!bootShell) {
+    void bridge?.revealWindow?.().catch(() => undefined);
+    return;
+  }
+
   const environment = readEnvironment(bridge);
   const offline = !bridge && navigator.onLine === false;
 
@@ -400,4 +403,5 @@ export function showBootError(error: unknown) {
       status,
     ]),
   );
+  void bridge?.revealWindow?.().catch(() => undefined);
 }

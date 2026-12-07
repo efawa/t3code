@@ -31,7 +31,7 @@ import * as Exit from "effect/Exit";
 import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Schedule from "effect/Schedule";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import type * as Scope from "effect/Scope";
@@ -947,7 +947,12 @@ export const make = Effect.gen(function* () {
         agentEnds.set(event.threadId, commands);
         commands.set(item.id, changeRequestsClosedBy(item.input));
         if (isOrchestrationV2WorkActive(item.status)) return Effect.void;
+        finished.delete(item.id);
         finished.add(item.id);
+        if (finished.size > 512) {
+          const oldest = finished.values().next().value;
+          if (oldest !== undefined) finished.delete(oldest);
+        }
         const done = Effect.sync(() => {
           commands.delete(item.id);
           if (commands.size === 0 && agentEnds.get(event.threadId) === commands) {
@@ -985,12 +990,17 @@ export const make = Effect.gen(function* () {
         );
       }
     });
+    const watchSweepWake = yield* Queue.sliding<void>(1);
     // A watch's first read is its baseline, so it reads now: CI that finishes before the next
     // sweep would otherwise be taken as old news and never wake the thread.
     yield* forkParked(
       Stream.runForEach(engine.streamDomainEvents, (event) => {
         if (event.type !== "thread.pull-request-synced") return Effect.void;
-        const unread = visibleThreadPullRequests(event.payload.pullRequests ?? []).flatMap((link) =>
+        const visible = visibleThreadPullRequests(event.payload.pullRequests ?? []);
+        if (visible.some((link) => link.watch !== undefined)) {
+          Queue.offerUnsafe(watchSweepWake, undefined);
+        }
+        const unread = visible.flatMap((link) =>
           link.watch === undefined || lives.has(lifeKeyOf(event.threadId, link, link.watch))
             ? []
             : [threadPullRequestKeyOf(link)],
@@ -999,11 +1009,22 @@ export const make = Effect.gen(function* () {
       }).pipe(Effect.catchCause(logFailure("pull request watch event stream failed", {}))),
     );
     yield* forkParked(
-      sweep.pipe(
-        Effect.andThen(follow),
-        Effect.repeat(Schedule.spaced(`${SWEEP_MINUTES} minutes`)),
-        Effect.asVoid,
-      ),
+      Effect.gen(function* () {
+        while (true) {
+          yield* sweep;
+          yield* follow;
+          if (currentGroups.length === 0) {
+            // Park at 0 wakeups/s and 0 SQLite reads when no pull request watches are active.
+            yield* Queue.take(watchSweepWake);
+            continue;
+          }
+          // @effect-diagnostics-next-line raceFirstWithSleepToTimeout:off - wakes the sweep early when a new watch is added.
+          yield* Effect.raceFirst(
+            Effect.sleep(`${SWEEP_MINUTES} minutes`),
+            Queue.take(watchSweepWake),
+          );
+        }
+      }),
     );
   });
 

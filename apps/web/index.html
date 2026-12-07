@@ -717,7 +717,7 @@
           }
           if (migrationLabel.isConnected) setTimeout(updateMigrationProgress, 1000);
         };
-        void updateMigrationProgress();
+        setTimeout(updateMigrationProgress, 500);
       }
     </script>
     <script type="module" src="/src/bootstrap.ts"></script>

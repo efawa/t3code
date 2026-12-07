@@ -22,8 +22,9 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as MilestoneHub from "../milestones/MilestoneHub.ts";
+import { detailCut } from "./workflowText.ts";
 
-export { WorkflowRun, WorkflowRunStatus, WorkflowStep };
+export { detailCut, WorkflowRun, WorkflowRunStatus, WorkflowStep };
 
 /** Where a signal goes: one wait of one run, or whichever run of a workflow waits on a channel. */
 export type SignalAddress =
@@ -206,11 +207,6 @@ const stepResultCut = (text: string) => {
 };
 /** The most runs waiting on a person the whole list holds, newest first. */
 export const WAITING_LISTED = 500;
-const DETAIL_KEPT = 2_000;
-export const detailCut = (text: string) =>
-  text.length <= DETAIL_KEPT
-    ? text
-    : text.slice(0, splitsSurrogatePair(text, DETAIL_KEPT) ? DETAIL_KEPT - 1 : DETAIL_KEPT);
 const SIGNAL_IDS_KEPT = Duration.days(7);
 const REFERENCE_TITLE_KEPT = 300;
 const SUBJECT_TITLE_KEPT = 200;

@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Probes the server's native SQLite ownership lock.
+import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 
 import * as Duration from "effect/Duration";
@@ -44,6 +45,10 @@ const isHomeOwnershipLocked = Effect.fn("DesktopHomeOwner.isHomeOwnershipLocked"
   const { stateDir } = yield* DesktopEnvironment.DesktopEnvironment;
   const lockPath = path.join(stateDir, "server-owner.sqlite");
   return yield* Effect.sync(() => {
+    // Fresh launches have no ownership lock file yet; skip opening node:sqlite entirely.
+    if (!NodeFS.existsSync(lockPath)) {
+      return false;
+    }
     try {
       const db = new NodeSqlite.DatabaseSync(lockPath, { readOnly: true });
       try {
@@ -62,13 +67,16 @@ const isHomeOwnershipLocked = Effect.fn("DesktopHomeOwner.isHomeOwnershipLocked"
 
 // A quitting app's backend holds the lock until it exits, which can outlast the relaunch of an update.
 const HOME_OWNERSHIP_RELEASE_GRACE = Duration.sum(BACKEND_QUIT_STOP_TIMEOUT, Duration.seconds(3));
-const HOME_OWNERSHIP_RELEASE_POLL_INTERVAL = Duration.millis(250);
+const HOME_OWNERSHIP_RELEASE_POLL_INITIAL_MS = 25;
+const HOME_OWNERSHIP_RELEASE_POLL_MAX_MS = 250;
 
 /** Whether the ownership lock is free, or frees within the grace a shutting-down server needs. */
 export const awaitHomeOwnershipRelease = Effect.fn("DesktopHomeOwner.awaitHomeOwnershipRelease")(
   function* () {
+    let delayMs = HOME_OWNERSHIP_RELEASE_POLL_INITIAL_MS;
     while (yield* isHomeOwnershipLocked()) {
-      yield* Effect.sleep(HOME_OWNERSHIP_RELEASE_POLL_INTERVAL);
+      yield* Effect.sleep(Duration.millis(delayMs));
+      delayMs = Math.min(delayMs * 2, HOME_OWNERSHIP_RELEASE_POLL_MAX_MS);
     }
     return true;
   },

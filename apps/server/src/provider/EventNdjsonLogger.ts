@@ -23,6 +23,7 @@ import {
   ATTACHMENT_ID_THREAD_SEGMENT_MAX_CHARS,
   toSafeThreadAttachmentSegment,
 } from "../attachmentStore.ts";
+import { registerPreCompactCleanupListener } from "../persistence/idleHeapCompaction.ts";
 import type * as ResourceAttribution from "../resourceTelemetry/ResourceAttribution.ts";
 
 const MEBIBYTE = 1024 * 1024;
@@ -33,7 +34,8 @@ const DEFAULT_BATCH_WINDOW_MS = 1_000;
 const DEFAULT_MAX_TOTAL_BYTES = 512 * MEBIBYTE;
 const DEFAULT_MAX_AGE_MS = 14 * DAY_MS;
 const DEFAULT_RETENTION_CHECK_INTERVAL_MS = 5 * 60 * 1_000;
-const DEFAULT_MAX_BUFFERED_BYTES = MEBIBYTE;
+const DEFAULT_SINK_IDLE_TTL_MS = 15_000;
+const DEFAULT_MAX_BUFFERED_BYTES = 256 * 1024;
 const DEFAULT_MAX_BUFFERED_RECORDS = 512;
 const MAX_RECORD_CHARACTERS = 64 * 1024;
 const MAX_RECORD_FIELDS = 1_024;
@@ -121,10 +123,15 @@ export interface PendingRecord {
 
 type AsyncFileSink = Effect.Success<ReturnType<typeof makeAsyncRotatingFileSink>>;
 
+interface CachedFileSink {
+  readonly sink: AsyncFileSink;
+  readonly lastUsedAt: number;
+}
+
 interface StoreState {
   readonly pending: Array<PendingRecord>;
   readonly pendingBytes: number;
-  readonly sinks: ReadonlyMap<string, AsyncFileSink>;
+  readonly sinks: ReadonlyMap<string, CachedFileSink>;
   readonly writtenSinceRetention: ReadonlySet<string>;
   readonly flushScheduled: boolean;
   readonly closed: boolean;
@@ -575,19 +582,21 @@ const drainPending = Effect.fnUntraced(function* (input: {
   for (const [threadSegment, records] of recordsBySegment) {
     const filePath = providerLogPath(input.directory, input.filePrefix, threadSegment);
     writtenSegments.add(threadSegment);
-    let sink = sinks.get(threadSegment);
-    if (!sink) {
+    let entry = sinks.get(threadSegment);
+    if (!entry) {
       const created = yield* input.makeSink(filePath).pipe(Effect.result);
       if (Result.isFailure(created)) {
         failures.push({ filePath, cause: created.failure });
         continue;
       }
-      sink = created.success;
-      sinks.set(threadSegment, sink);
+      entry = { sink: created.success, lastUsedAt: input.now };
+      sinks.set(threadSegment, entry);
+    } else {
+      sinks.set(threadSegment, { sink: entry.sink, lastUsedAt: input.now });
     }
 
     const written = yield* writeBatchedMessages(
-      sink,
+      entry.sink,
       records,
       input.options.maxBytes,
       (writtenRecords) => {
@@ -606,6 +615,18 @@ const drainPending = Effect.fnUntraced(function* (input: {
     if (Result.isFailure(written)) {
       sinks.delete(threadSegment);
       failures.push({ filePath, cause: written.failure });
+    }
+  }
+
+  if (input.close) {
+    sinks.clear();
+  } else {
+    // Release idle per-thread AsyncFileSink caches promptly; they reopen lazily on the next write,
+    // while `writtenSinceRetention` continues to govern on-disk retention intervals.
+    for (const [threadSegment, entry] of sinks) {
+      if (input.now - entry.lastUsedAt >= DEFAULT_SINK_IDLE_TTL_MS) {
+        sinks.delete(threadSegment);
+      }
     }
   }
 
@@ -720,6 +741,14 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
     lastRetentionAt: initializedAt,
   });
   const timerScope = yield* Scope.make();
+  const runFork = Effect.runForkWith(yield* Effect.context<never>());
+
+  const releaseIdleSinks = SynchronizedRef.update(stateRef, (state) =>
+    state.pending.length === 0 && state.sinks.size > 0 ? { ...state, sinks: new Map() } : state,
+  );
+  const unregisterPreCompactCleanup = registerPreCompactCleanupListener(() => {
+    runFork(releaseIdleSinks.pipe(Effect.ignore));
+  });
 
   const flush = Effect.fnUntraced(function* (timerFired: boolean, close: boolean) {
     const startedAt = yield* Clock.currentTimeMillis;
@@ -777,6 +806,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
   });
 
   const close = Effect.fnUntraced(function* () {
+    unregisterPreCompactCleanup();
     yield* flush(false, true);
     yield* Scope.close(timerScope, Exit.void);
   });

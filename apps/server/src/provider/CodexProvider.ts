@@ -17,8 +17,8 @@ import * as Scope from "effect/Scope";
 import * as Types from "effect/Types";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import * as CodexClient from "effect-codex-app-server/client";
-import * as CodexSchema from "effect-codex-app-server/schema";
+import type * as CodexClient from "effect-codex-app-server/client";
+import type * as CodexSchema from "effect-codex-app-server/schema";
 import * as CodexErrors from "effect-codex-app-server/errors";
 
 import type {
@@ -35,6 +35,7 @@ import { PREFERRED_DEFAULT_CODEX_MODELS, ServerSettingsError } from "@t3tools/co
 
 import { codexModelFamily, createModelCapabilities } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { codexPlanLabel } from "./codexPlanLabel.ts";
 import {
   codexAppServerArgs,
   codexUsesStrictConfig,
@@ -207,42 +208,6 @@ function codexAccountAuthLabel(
   // account/read takes the plan from the cached login token; the usage read asks the backend.
   const usageLabel = usagePlanType === "unknown" ? undefined : codexPlanLabel(usagePlanType);
   return usageLabel ?? codexPlanLabel(account.planType);
-}
-
-export function codexPlanLabel(planType: string | null | undefined): string | undefined {
-  switch (planType) {
-    case "free":
-      return "ChatGPT Free Subscription";
-    case "go":
-      return "ChatGPT Go Subscription";
-    case "plus":
-      return "ChatGPT Plus Subscription";
-    case "pro":
-      return "ChatGPT Pro 200 Subscription";
-    case "prolite":
-      return "ChatGPT Pro 100 Subscription";
-    case "promax":
-      return "ChatGPT Pro 500 Subscription";
-    case "self_serve_business_prolite":
-      return "ChatGPT Business Premium Subscription";
-    case "team":
-    case "self_serve_business_usage_based":
-    case "business":
-      return "ChatGPT Business Subscription";
-    case "ent26":
-    case "enterprise_cbp_automation":
-    case "enterprise_cbp_usage_based":
-    case "enterprise":
-      return "ChatGPT Enterprise Subscription";
-    case "edu":
-    case "edu_plus":
-    case "edu_pro":
-      return "ChatGPT Edu Subscription";
-    case "unknown":
-      return "ChatGPT Subscription";
-    default:
-      return undefined;
-  }
 }
 
 function codexAccountEmail(account: CodexSchema.V2GetAccountResponse["account"]) {
@@ -672,8 +637,9 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
           }),
       ),
     );
-  const clientContext = yield* Layer.build(CodexClient.layerChildProcess(child));
-  const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
+  const codexClientModule = yield* Effect.promise(() => import("effect-codex-app-server/client"));
+  const clientContext = yield* Layer.build(codexClientModule.layerChildProcess(child));
+  const client = yield* Effect.service(codexClientModule.CodexAppServerClient).pipe(
     Effect.provide(clientContext),
   );
   const initialize = yield* client.request("initialize", buildCodexInitializeParams());

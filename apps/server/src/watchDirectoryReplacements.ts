@@ -4,7 +4,9 @@ import * as NodePath from "node:path";
 
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -36,17 +38,23 @@ export const watchDirectoryReplacements = <R>(
   );
 
 /** Watch the parent for changes to the entry at `path`, which a watch on `path` itself misses. */
-export const watchDirectoryEntry = (path: string, ready: Deferred.Deferred<void>) => {
+export const watchDirectoryEntry = (
+  path: string,
+  ready: Deferred.Deferred<void>,
+  onError?: () => void,
+) => {
   const directory = NodePath.dirname(path);
   const name = NodePath.basename(path);
-  const watchError = (cause: unknown) =>
-    PlatformError.systemError({
+  const watchError = (cause: unknown) => {
+    onError?.();
+    return PlatformError.systemError({
       _tag: "Unknown",
       module: "FileSystem",
       method: "watch",
       pathOrDescriptor: directory,
       cause,
     });
+  };
   const identity = () => {
     try {
       const info = NodeFS.statSync(path, { bigint: true });
@@ -118,8 +126,17 @@ export const watchDirectoryPath = (
   consumeMissingObservation: Effect.Effect<boolean>,
 ) => {
   const entry = NodePath.resolve(directory);
+  let parentWatchFailed = false;
+  let wakeProbe: (() => void) | undefined;
+  const isSymlinkIdentity = (value: string | null | undefined) =>
+    value === "" || (typeof value === "string" && value.startsWith("link:"));
+
   return watchDirectoryReplacements(
-    (ready) => watchDirectoryEntry(entry, ready),
+    (ready) =>
+      watchDirectoryEntry(entry, ready, () => {
+        parentWatchFailed = true;
+        wakeProbe?.();
+      }),
     Stream.unwrap(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -130,6 +147,7 @@ export const watchDirectoryPath = (
             Stream.onEnd(
               Effect.sync(() => {
                 childEnded = true;
+                wakeProbe?.();
               }),
             ),
           );
@@ -137,8 +155,6 @@ export const watchDirectoryPath = (
 
         const fileIdentity = (info: FileSystem.File.Info) =>
           `${info.dev}:${info.ino.valueOrUndefined}:${info.birthtime.valueOrUndefined?.getTime()}`;
-        // One probe per second catches replacements the watches cannot see: a link target's
-        // ancestors, or the entry becoming a link before macOS has armed the parent watch.
         // A missing entry probes as null and a link whose target is missing as "".
         const identity = fs.lstat(entry).pipe(
           Effect.flatMap((info) => {
@@ -157,14 +173,27 @@ export const watchDirectoryPath = (
         // The identity of the tree the current watches were acquired on.
         let previous: string | null | undefined;
         return watchDirectoryReplacements(
-          (ready) => {
-            let retryDelay = 1;
-            let nextRetry = 0;
-            return Stream.tick("1 second").pipe(
-              Stream.mapEffect(() => identity),
-              Stream.zipWithIndex,
-              Stream.mapEffect(([current, tick]) =>
-                Effect.gen(function* () {
+          (ready) =>
+            Stream.unwrap(
+              Effect.gen(function* () {
+                const rebuilds = yield* Queue.sliding<void>(1);
+                const wake = yield* Queue.sliding<void>(1);
+                const wakeNow = () => {
+                  Queue.offerUnsafe(wake, undefined);
+                };
+                wakeProbe = wakeNow;
+                yield* Effect.addFinalizer(() =>
+                  Effect.sync(() => {
+                    if (wakeProbe === wakeNow) wakeProbe = undefined;
+                  }),
+                );
+                let retryDelay = 1;
+                let nextRetryAtMs = 0;
+                let pollBackoffSeconds = 1;
+                let armingChecked = false;
+                const runProbe = Effect.gen(function* () {
+                  const nowMs = yield* Clock.currentTimeMillis;
+                  const current = yield* identity;
                   // A catalog read can see the path missing even if both probes see the same inode.
                   const sawMissing = Boolean(current) && (yield* consumeMissingObservation);
                   const replaced = previous !== undefined && current !== previous;
@@ -173,22 +202,69 @@ export const watchDirectoryPath = (
 
                   if (replaced || sawMissing || !childEnded) {
                     retryDelay = 1;
-                    nextRetry = tick + 1;
+                    nextRetryAtMs = 0;
                   }
-                  if (firstProbe) return false;
-                  if (replaced || sawMissing) return true;
-                  if (!childEnded || !current || tick < nextRetry) return false;
+                  const retryDue = childEnded && Boolean(current) && nowMs >= nextRetryAtMs;
+                  const shouldRebuild = !firstProbe && (replaced || sawMissing || retryDue);
+                  if (shouldRebuild && !replaced && !sawMissing) {
+                    // A stable inode can stay unwatchable due to permissions or OS watch limits.
+                    nextRetryAtMs = nowMs + retryDelay * 1_000;
+                    retryDelay = Math.min(60, retryDelay * 2);
+                  }
+                  if (shouldRebuild) {
+                    yield* Queue.offer(rebuilds, undefined);
+                  }
+                  return { current, changed: replaced || sawMissing };
+                });
 
-                  // A stable inode can stay unwatchable due to permissions or OS watch limits.
-                  retryDelay = Math.min(60, retryDelay * 2);
-                  nextRetry = tick + retryDelay;
-                  return true;
-                }),
-              ),
-              Stream.tap(() => Deferred.succeed(ready, undefined)),
-              Stream.filter((rebuild) => rebuild),
-            );
-          },
+                const initial = yield* runProbe;
+
+                yield* Effect.gen(function* () {
+                  let current = initial.current;
+                  while (true) {
+                    const needsRetry = childEnded && Boolean(current);
+                    const needsFallbackPoll = parentWatchFailed || isSymlinkIdentity(current);
+                    if (!armingChecked) {
+                      // One post-startup probe catches macOS parent-watch arming races.
+                      yield* Queue.take(wake).pipe(Effect.timeoutOption("1 second"));
+                      armingChecked = true;
+                    } else if (!needsRetry && !needsFallbackPoll) {
+                      pollBackoffSeconds = 1;
+                      yield* Queue.take(wake);
+                    } else if (needsRetry) {
+                      const nowMs = yield* Clock.currentTimeMillis;
+                      const retryWaitMs = Math.max(0, nextRetryAtMs - nowMs);
+                      const fallbackWaitMs = needsFallbackPoll
+                        ? pollBackoffSeconds * 1_000
+                        : Number.POSITIVE_INFINITY;
+                      const waitMs = Math.min(retryWaitMs, fallbackWaitMs);
+                      if (waitMs > 0) {
+                        yield* Effect.sleep(Duration.millis(waitMs));
+                      }
+                      if (needsFallbackPoll && fallbackWaitMs <= retryWaitMs) {
+                        pollBackoffSeconds = Math.min(60, pollBackoffSeconds * 2);
+                      }
+                    } else {
+                      const woke = yield* Queue.take(wake).pipe(
+                        Effect.timeoutOption(Duration.seconds(pollBackoffSeconds)),
+                      );
+                      if (Option.isSome(woke)) {
+                        pollBackoffSeconds = 1;
+                      } else {
+                        pollBackoffSeconds = Math.min(60, pollBackoffSeconds * 2);
+                      }
+                    }
+                    const next = yield* runProbe;
+                    if (next.changed) pollBackoffSeconds = 1;
+                    current = next.current;
+                  }
+                }).pipe(Effect.forkScoped({ startImmediately: true }));
+
+                yield* Deferred.succeed(ready, undefined);
+
+                return Stream.fromQueue(rebuilds);
+              }),
+            ),
           Stream.unwrap(
             // Probe before resolving so a tree swapped in between reads as a replacement.
             identity.pipe(
