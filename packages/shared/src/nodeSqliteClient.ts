@@ -1,4 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Checks the WAL file size synchronously outside Effect before lazily spawning the checkpoint worker.
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Checks the WAL file size via node:fs outside Effect before lazily spawning the checkpoint worker.
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
@@ -993,6 +993,7 @@ const check = (force) => {
     } catch {}
     state = frames.get();
   }
+  const reported = state;
   let scheduledTruncateRetry = false;
   if (force && state.log > 0 && state.log === state.checkpointed) {
     let walSize = 0;
@@ -1023,11 +1024,11 @@ const check = (force) => {
   }
   // The WAL restarts only once every frame is checkpointed, so catch up when writes pause.
   // A reader pinning the WAL stops progress; the next write retries instead of a timer loop.
-  const progressed = !force || state.checkpointed > before.checkpointed;
+  const progressed = !force || reported.checkpointed > before.checkpointed || state.log < reported.log;
   if (!scheduledTruncateRetry && state.log > state.checkpointed && progressed) {
     idle = setTimeout(() => run(true), workerData.idleMs);
   }
-  parentPort.postMessage({ type: "checked", log: state.log, checkpointed: state.checkpointed });
+  parentPort.postMessage({ type: "checked", log: reported.log, checkpointed: reported.checkpointed });
   if (!scheduledTruncateRetry && !force && state.log > 0 && state.log === state.checkpointed) {
     let walSize = 0;
     try {
