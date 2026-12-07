@@ -1,9 +1,7 @@
 import { makeEnvironmentHttpApiClient } from "@t3tools/client-runtime/rpc";
 import * as Context from "effect/Context";
-import * as Effect from "effect/Effect";
+import type * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-
-import { resolvePrimaryEnvironmentHttpUrl } from "./target";
 
 type PrimaryEnvironmentHttpApiClient = Effect.Success<
   ReturnType<typeof makeEnvironmentHttpApiClient>
@@ -18,8 +16,5 @@ export const PrimaryEnvironmentHttpClient: Context.Service<
   PrimaryEnvironmentHttpApiClient
 > = Context.Service("@t3tools/web/environments/primary/httpClient/PrimaryEnvironmentHttpClient");
 
-const make = Effect.suspend(() =>
-  makeEnvironmentHttpApiClient(resolvePrimaryEnvironmentHttpUrl("/")),
-);
-
-export const layer = Layer.effect(PrimaryEnvironmentHttpClient, make);
+export const layerForBaseUrl = (baseUrl: string) =>
+  Layer.effect(PrimaryEnvironmentHttpClient, makeEnvironmentHttpApiClient(baseUrl));

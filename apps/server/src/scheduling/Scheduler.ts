@@ -14,8 +14,9 @@ import { forkParked, withoutParentSpan } from "../serverActivation.ts";
 import type * as DueHint from "./DueHint.ts";
 
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
-// Stay well below Node's 32-bit signed setTimeout limit (~24.8 days).
-const MAX_FINITE_SLEEP_MS = 24 * 60 * 60 * 1_000;
+// Cap finite sleeps below MISSED_FIXED_TIME_GRACE_MS (10m) so monotonic timers recheck wall-clock
+// jumps or host suspend/resume in memory without running SQL queries when nothing is due.
+const MAX_FINITE_SLEEP_MS = 5 * 60 * 1_000;
 
 interface RegisteredSource {
   readonly run: Effect.Effect<void>;
@@ -138,14 +139,14 @@ const make = Effect.gen(function* () {
   );
 
   let nextFallbackTickAtMs: number | null = null;
-  const nextWakeDelayMs = Effect.gen(function* () {
+  const nextWakePlan = Effect.gen(function* () {
     const current = yield* Ref.get(sources);
     if (current.size === 0) {
       nextFallbackTickAtMs = null;
-      return Infinity;
+      return { delayMs: Infinity, clamped: false };
     }
     const nowMs = yield* Clock.currentTimeMillis;
-    let minDelayMs = Infinity;
+    let minRemainingMs = Infinity;
     let needsFallbackPoll = false;
     for (const entry of current.values()) {
       if (entry.dueHint === undefined) {
@@ -158,9 +159,9 @@ const make = Effect.gen(function* () {
       } else if (dueAtMs !== Infinity) {
         const remainingMs = dueAtMs - nowMs;
         if (remainingMs > 0) {
-          minDelayMs = Math.min(minDelayMs, Math.min(MAX_FINITE_SLEEP_MS, remainingMs));
+          minRemainingMs = Math.min(minRemainingMs, remainingMs);
         } else if (!entry.isRunning() && entry.lastDispatchedDueAtMs !== dueAtMs) {
-          return 0;
+          return { delayMs: 0, clamped: false };
         } else {
           needsFallbackPoll = true;
         }
@@ -169,11 +170,20 @@ const make = Effect.gen(function* () {
     if (needsFallbackPoll) {
       // Keep an absolute fallback deadline so frequent wakeup signals cannot starve polling.
       nextFallbackTickAtMs ??= nowMs + DEFAULT_POLL_INTERVAL_MS;
-      minDelayMs = Math.min(minDelayMs, Math.max(0, nextFallbackTickAtMs - nowMs));
-    } else {
-      nextFallbackTickAtMs = null;
+      const fallbackDelayMs = Math.max(0, nextFallbackTickAtMs - nowMs);
+      return {
+        delayMs: Math.min(minRemainingMs, fallbackDelayMs),
+        clamped: false,
+      };
     }
-    return minDelayMs;
+    nextFallbackTickAtMs = null;
+    if (!Number.isFinite(minRemainingMs)) {
+      return { delayMs: Infinity, clamped: false };
+    }
+    if (minRemainingMs > MAX_FINITE_SLEEP_MS) {
+      return { delayMs: MAX_FINITE_SLEEP_MS, clamped: true };
+    }
+    return { delayMs: minRemainingMs, clamped: false };
   });
 
   // Compute min(nextDueAt) across registered sources' DueHints: block indefinitely on
@@ -182,7 +192,7 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       loopStarted = true;
       while (true) {
-        const delayMs = yield* nextWakeDelayMs;
+        const { delayMs, clamped } = yield* nextWakePlan;
         if (!Number.isFinite(delayMs)) {
           yield* Queue.take(wakeup);
           continue;
@@ -193,7 +203,7 @@ const make = Effect.gen(function* () {
           continue;
         }
         const woke = yield* Queue.take(wakeup).pipe(Effect.timeoutOption(Duration.millis(delayMs)));
-        if (Option.isNone(woke)) {
+        if (Option.isNone(woke) && !clamped) {
           nextFallbackTickAtMs = null;
           yield* tick;
         }

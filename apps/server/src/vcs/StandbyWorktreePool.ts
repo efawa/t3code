@@ -13,6 +13,7 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -444,6 +445,31 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
     return false;
   });
 
+  const readHeadSymbolicBaseFast = Effect.fnUntraced(function* (
+    repoRoot: string,
+  ): Effect.fn.Return<
+    { readonly branchName: string; readonly baseRef: string } | null | undefined
+  > {
+    const dirs = yield* resolveGitDirectoriesFast(repoRoot);
+    if (dirs === null) return undefined;
+    const headRaw = yield* fileSystem
+      .readFileString(path.join(dirs.gitDir, "HEAD"))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (headRaw === null) return undefined;
+    const trimmed = headRaw.trim();
+    if (trimmed.startsWith("ref: refs/heads/")) {
+      const branchName = trimmed.slice("ref: refs/heads/".length).trim();
+      if (branchName.length > 0) {
+        return { branchName, baseRef: `refs/heads/${branchName}` };
+      }
+      return undefined;
+    }
+    if (/^[0-9a-f]{40,64}$/i.test(trimmed)) {
+      return null;
+    }
+    return undefined;
+  });
+
   const worktreeCheckedOutOnBranchFast = Effect.fnUntraced(function* (
     worktreePath: string,
     expectedBranch: string,
@@ -722,18 +748,41 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
       ).pipe(Effect.orElseSucceed(() => null));
 
       if ((added === null || added.exitCode !== 0) && !disposed) {
+        const branchExisted =
+          added !== null && /a branch named .+ already exists/i.test(added.stderr);
+        const partialExists = yield* fileSystem
+          .exists(standbyPath)
+          .pipe(Effect.orElseSucceed(() => false));
+        if (partialExists) {
+          yield* cleanupUnclaimedWorktree(
+            repoRoot,
+            standbyPath,
+            undefined,
+            branchExisted ? null : candidateBranch,
+          );
+        } else if (!branchExisted) {
+          yield* deleteLocalBranchBestEffort(repoRoot, candidateBranch);
+        }
         precreatedBranch = null;
         warming.precreatedBranch = null;
-        added = yield* executeBackgroundGit(
-          "StandbyWorktreePool.createDetached",
-          repoRoot,
-          ["-c", "checkout.workers=0", "worktree", "add", "--detach", "--", standbyPath, headSha],
-          { allowNonZeroExit: true, timeoutMs: STANDBY_WARM_TIMEOUT_MS },
-        ).pipe(Effect.orElseSucceed(() => null));
+        const stillOccupied = yield* fileSystem
+          .exists(standbyPath)
+          .pipe(Effect.orElseSucceed(() => true));
+        if (!disposed && !stillOccupied) {
+          added = yield* executeBackgroundGit(
+            "StandbyWorktreePool.createDetached",
+            repoRoot,
+            ["-c", "checkout.workers=0", "worktree", "add", "--detach", "--", standbyPath, headSha],
+            { allowNonZeroExit: true, timeoutMs: STANDBY_WARM_TIMEOUT_MS },
+          ).pipe(Effect.orElseSucceed(() => null));
+        }
       }
 
       if (added === null || added.exitCode !== 0 || disposed) {
-        if (added?.exitCode === 0) {
+        const cleanupNeeded =
+          added?.exitCode === 0 ||
+          (yield* fileSystem.exists(standbyPath).pipe(Effect.orElseSucceed(() => false)));
+        if (cleanupNeeded) {
           yield* cleanupUnclaimedWorktree(repoRoot, standbyPath, undefined, precreatedBranch);
         }
         yield* Deferred.succeed(deferred, null);
@@ -904,155 +953,78 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
         }
       };
 
-      const targetRef = input.startRef === "-" ? "@{-1}" : input.startRef;
-      const canTryPrecreatedBranch =
-        input.canReusePrecreatedBranch === true && claimedEntry.precreatedBranch !== null;
-
-      const [worktreeGitExists, fastTargetSha, precreatedBranchVerified] = yield* Effect.all(
-        [
-          fileSystem
-            .exists(path.join(claimedEntry.path, ".git"))
-            .pipe(Effect.orElseSucceed(() => false)),
-          resolveLocalGitRefFast(input.repoRoot, targetRef, claimedEntry.headSha),
-          canTryPrecreatedBranch
-            ? worktreeCheckedOutOnBranchFast(
-                claimedEntry.path,
-                claimedEntry.precreatedBranch!,
-                claimedEntry.headSha,
-              )
-            : Effect.succeed(false),
-        ],
-        { concurrency: "unbounded" },
-      );
-
-      if (!worktreeGitExists) {
-        releasePendingClaimOnAbort();
-        yield* ClaudeDraftPrewarmer.disposeStandbyForCwd(claimedEntry.path);
-        yield* ClaudeDraftPrewarmer.disposeStandbyForCwd(claimedEntry.realPath);
-        if (claimedEntry.precreatedBranch !== null) {
-          runFork(
-            deleteLocalBranchBestEffort(claimedEntry.repoRoot, claimedEntry.precreatedBranch).pipe(
-              Effect.forkIn(scope),
-            ),
-          );
-        }
-        return null;
-      }
-
-      const targetSha =
-        fastTargetSha ??
-        (yield* executeGit(
-          "StandbyWorktreePool.resolveTarget",
-          input.repoRoot,
-          ["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`],
-          { allowNonZeroExit: true, timeoutMs: 5_000 },
-        ).pipe(
-          Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : "")),
-          Effect.orElseSucceed(() => ""),
-        ));
-      if (targetSha.length === 0) {
-        releasePendingClaimOnAbort();
-        // Put the untouched standby back so normal createWorktree reports the bad base ref.
+      const restoreOrCleanupUntouched = () => {
         if (!disposed && !readyByRepo.has(repoKey)) {
           readyByRepo.set(repoKey, claimedEntry);
-        }
-        return null;
-      }
-
-      const targetMatchesHead = targetSha.toLowerCase() === claimedEntry.headSha.toLowerCase();
-      let effectiveBranch: string;
-      let reusedPrecreatedBranch = false;
-
-      if (canTryPrecreatedBranch && targetMatchesHead && precreatedBranchVerified) {
-        // Zero-subprocess fast path: standby worktree is already checked out on a unique
-        // temporary branch at the exact target commit.
-        effectiveBranch = claimedEntry.precreatedBranch!;
-        reusedPrecreatedBranch = true;
-      } else {
-        if (!targetMatchesHead) {
-          // Verify a moved target commit still has no submodules or sparse patterns before reusing.
-          const [submodulesResult, sparsePatterns] = yield* Effect.all(
-            [
-              executeGit(
-                "StandbyWorktreePool.checkTargetSubmodules",
-                input.repoRoot,
-                ["ls-tree", "-z", targetSha, "--", ".gitmodules"],
-                { allowNonZeroExit: true, timeoutMs: 5_000 },
-              ).pipe(Effect.orElseSucceed(() => null)),
-              readWorktreeSparsePatterns(input.repoRoot, targetSha).pipe(
-                Effect.orElseSucceed(() => "unsupported"),
-              ),
-            ],
-            { concurrency: "unbounded" },
+        } else {
+          runFork(
+            cleanupUnclaimedWorktree(
+              claimedEntry.repoRoot,
+              claimedEntry.path,
+              claimedEntry.realPath,
+              claimedEntry.precreatedBranch,
+            ).pipe(Effect.forkIn(scope)),
           );
-          if (
-            submodulesResult === null ||
-            submodulesResult.exitCode !== 0 ||
-            submodulesResult.stdout.length > 0 ||
-            sparsePatterns !== null
-          ) {
-            releasePendingClaimOnAbort();
-            if (!disposed && !readyByRepo.has(repoKey)) {
-              readyByRepo.set(repoKey, claimedEntry);
-            }
-            return null;
-          }
         }
+      };
 
-        const branchParts =
-          input.flattenBranchOnConflict !== undefined ? input.branch.split("/") : [];
-        const branchPrefixes =
-          branchParts.length > 1
-            ? Array.from({ length: branchParts.length - 1 }, (_, index) =>
-                branchParts.slice(0, index + 1).join("/"),
-              )
-            : [];
-        let hasPrefixConflict = false;
-        if (branchPrefixes.length > 0) {
-          const fastConflict = yield* hasLocalBranchPrefixConflictFast(
-            input.repoRoot,
-            branchPrefixes,
-          );
-          if (fastConflict !== null) {
-            hasPrefixConflict = fastConflict;
-          } else {
-            const prefixConflicts = yield* Effect.forEach(
-              branchPrefixes,
-              (prefix) =>
-                executeGit(
-                  "StandbyWorktreePool.checkBranchPrefix",
-                  input.repoRoot,
-                  ["rev-parse", "--verify", "--quiet", `refs/heads/${prefix}^{commit}`],
-                  { allowNonZeroExit: true, timeoutMs: 5_000 },
-                ).pipe(
-                  Effect.map((result) => result.exitCode === 0),
-                  Effect.orElseSucceed(() => false),
-                ),
-              { concurrency: "unbounded" },
+      let handedOff = false;
+      let worktreeMissing = false;
+      let checkoutStarted = false;
+      let checkoutBranch: string | null = null;
+
+      return yield* Effect.gen(function* () {
+        const targetRef = input.startRef === "-" ? "@{-1}" : input.startRef;
+        const trimmedBaseRef = input.baseRefName.trim();
+        const baseRefIsHead = trimmedBaseRef === "HEAD" || trimmedBaseRef === "@";
+        const canTryPrecreatedBranch =
+          input.canReusePrecreatedBranch === true && claimedEntry.precreatedBranch !== null;
+
+        const [
+          worktreeGitExists,
+          fastTargetSha,
+          standbyCurrentHeadSha,
+          precreatedBranchVerified,
+          fastHeadBase,
+        ] = yield* Effect.all(
+          [
+            fileSystem
+              .exists(path.join(claimedEntry.path, ".git"))
+              .pipe(Effect.orElseSucceed(() => false)),
+            resolveLocalGitRefFast(input.repoRoot, targetRef, claimedEntry.headSha),
+            resolveLocalGitRefFast(claimedEntry.path, "HEAD", claimedEntry.headSha),
+            canTryPrecreatedBranch
+              ? worktreeCheckedOutOnBranchFast(
+                  claimedEntry.path,
+                  claimedEntry.precreatedBranch!,
+                  claimedEntry.headSha,
+                )
+              : Effect.succeed(false),
+            baseRefIsHead ? readHeadSymbolicBaseFast(input.repoRoot) : Effect.undefined,
+          ],
+          { concurrency: "unbounded" },
+        );
+
+        if (!worktreeGitExists) {
+          worktreeMissing = true;
+          releasePendingClaimOnAbort();
+          yield* ClaudeDraftPrewarmer.disposeStandbyForCwd(claimedEntry.path);
+          yield* ClaudeDraftPrewarmer.disposeStandbyForCwd(claimedEntry.realPath);
+          if (claimedEntry.precreatedBranch !== null) {
+            runFork(
+              deleteLocalBranchBestEffort(
+                claimedEntry.repoRoot,
+                claimedEntry.precreatedBranch,
+              ).pipe(Effect.forkIn(scope)),
             );
-            hasPrefixConflict = prefixConflicts.some(Boolean);
           }
+          return null;
         }
 
-        effectiveBranch =
-          hasPrefixConflict && input.flattenBranchOnConflict !== undefined
-            ? input.flattenBranchOnConflict === "replace-slashes"
-              ? input.branch.replaceAll("/", "-")
-              : flattenTemporaryWorktreeBranchName(input.branch)
-            : input.branch;
-
-        const branchFlag = effectiveBranch === claimedEntry.precreatedBranch ? "-B" : "-b";
-        const checkoutArgs = targetMatchesHead
-          ? ["checkout", "-q", branchFlag, effectiveBranch]
-          : ["checkout", "-q", branchFlag, effectiveBranch, targetSha];
-        const checkedOut = yield* executeGit(
-          "StandbyWorktreePool.checkoutBranch",
-          claimedEntry.path,
-          checkoutArgs,
-          { allowNonZeroExit: true, timeoutMs: 30_000 },
-        ).pipe(Effect.orElseSucceed(() => null));
-
-        if (checkedOut === null || checkedOut.exitCode !== 0) {
+        if (
+          standbyCurrentHeadSha !== null &&
+          standbyCurrentHeadSha !== claimedEntry.headSha.toLowerCase()
+        ) {
           releasePendingClaimOnAbort();
           runFork(
             cleanupUnclaimedWorktree(
@@ -1065,94 +1037,287 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
           return null;
         }
 
+        const resolvedHeadBase = baseRefIsHead
+          ? fastHeadBase !== undefined
+            ? fastHeadBase
+            : yield* resolveBranchBase(input.repoRoot, "HEAD").pipe(
+                Effect.orElseSucceed(() => null),
+              )
+          : null;
+
+        const targetSha =
+          fastTargetSha ??
+          (yield* executeGit(
+            "StandbyWorktreePool.resolveTarget",
+            input.repoRoot,
+            ["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`],
+            { allowNonZeroExit: true, timeoutMs: 5_000 },
+          ).pipe(
+            Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : "")),
+            Effect.orElseSucceed(() => ""),
+          ));
+        if (targetSha.length === 0) {
+          releasePendingClaimOnAbort();
+          // Put the untouched standby back so normal createWorktree reports the bad base ref.
+          restoreOrCleanupUntouched();
+          return null;
+        }
+
+        const targetMatchesHead = targetSha.toLowerCase() === claimedEntry.headSha.toLowerCase();
+        const canReusePrecreatedForBase = !(
+          baseRefIsHead &&
+          resolvedHeadBase === null &&
+          claimedEntry.precreatedBaseBranch !== null
+        );
+        let effectiveBranch: string;
+        let reusedPrecreatedBranch = false;
+
         if (
-          claimedEntry.precreatedBranch !== null &&
-          claimedEntry.precreatedBranch !== effectiveBranch
+          canTryPrecreatedBranch &&
+          canReusePrecreatedForBase &&
+          targetMatchesHead &&
+          precreatedBranchVerified
         ) {
+          // Zero-subprocess fast path: standby worktree is already checked out on a unique
+          // temporary branch at the exact target commit.
+          effectiveBranch = claimedEntry.precreatedBranch!;
+          reusedPrecreatedBranch = true;
+        } else {
+          if (!targetMatchesHead) {
+            // Verify a moved target commit still has no submodules or sparse patterns before reusing.
+            const [submodulesResult, sparsePatterns] = yield* Effect.all(
+              [
+                executeGit(
+                  "StandbyWorktreePool.checkTargetSubmodules",
+                  input.repoRoot,
+                  ["ls-tree", "-z", targetSha, "--", ".gitmodules"],
+                  { allowNonZeroExit: true, timeoutMs: 5_000 },
+                ).pipe(Effect.orElseSucceed(() => null)),
+                readWorktreeSparsePatterns(input.repoRoot, targetSha).pipe(
+                  Effect.orElseSucceed(() => "unsupported"),
+                ),
+              ],
+              { concurrency: "unbounded" },
+            );
+            if (
+              submodulesResult === null ||
+              submodulesResult.exitCode !== 0 ||
+              submodulesResult.stdout.length > 0 ||
+              sparsePatterns !== null
+            ) {
+              releasePendingClaimOnAbort();
+              restoreOrCleanupUntouched();
+              return null;
+            }
+          }
+
+          const branchParts =
+            input.flattenBranchOnConflict !== undefined ? input.branch.split("/") : [];
+          const branchPrefixes =
+            branchParts.length > 1
+              ? Array.from({ length: branchParts.length - 1 }, (_, index) =>
+                  branchParts.slice(0, index + 1).join("/"),
+                )
+              : [];
+          let hasPrefixConflict = false;
+          if (branchPrefixes.length > 0) {
+            const fastConflict = yield* hasLocalBranchPrefixConflictFast(
+              input.repoRoot,
+              branchPrefixes,
+            );
+            if (fastConflict !== null) {
+              hasPrefixConflict = fastConflict;
+            } else {
+              const prefixConflicts = yield* Effect.forEach(
+                branchPrefixes,
+                (prefix) =>
+                  executeGit(
+                    "StandbyWorktreePool.checkBranchPrefix",
+                    input.repoRoot,
+                    ["rev-parse", "--verify", "--quiet", `refs/heads/${prefix}^{commit}`],
+                    { allowNonZeroExit: true, timeoutMs: 5_000 },
+                  ).pipe(
+                    Effect.map((result) => result.exitCode === 0),
+                    Effect.orElseSucceed(() => false),
+                  ),
+                { concurrency: "unbounded" },
+              );
+              hasPrefixConflict = prefixConflicts.some(Boolean);
+            }
+          }
+
+          effectiveBranch =
+            hasPrefixConflict && input.flattenBranchOnConflict !== undefined
+              ? input.flattenBranchOnConflict === "replace-slashes"
+                ? input.branch.replaceAll("/", "-")
+                : flattenTemporaryWorktreeBranchName(input.branch)
+              : input.branch;
+
+          const branchFlag = effectiveBranch === claimedEntry.precreatedBranch ? "-B" : "-b";
+          const checkoutArgs = ["checkout", "-q", branchFlag, effectiveBranch, targetSha];
+          checkoutStarted = true;
+          checkoutBranch = effectiveBranch;
+          const checkedOut = yield* executeGit(
+            "StandbyWorktreePool.checkoutBranch",
+            claimedEntry.path,
+            checkoutArgs,
+            { allowNonZeroExit: true, timeoutMs: 30_000 },
+          ).pipe(Effect.orElseSucceed(() => null));
+
+          if (checkedOut === null || checkedOut.exitCode !== 0) {
+            releasePendingClaimOnAbort();
+            runFork(
+              cleanupUnclaimedWorktree(
+                claimedEntry.repoRoot,
+                claimedEntry.path,
+                claimedEntry.realPath,
+                claimedEntry.precreatedBranch,
+              ).pipe(Effect.forkIn(scope)),
+            );
+            return null;
+          }
+
+          if (
+            claimedEntry.precreatedBranch !== null &&
+            claimedEntry.precreatedBranch !== effectiveBranch
+          ) {
+            runFork(
+              Effect.sleep(Duration.millis(STANDBY_POST_CLAIM_BOOKKEEPING_DELAY_MS)).pipe(
+                Effect.andThen(
+                  deleteLocalBranchBestEffort(claimedEntry.repoRoot, claimedEntry.precreatedBranch),
+                ),
+                Effect.forkIn(scope),
+              ),
+            );
+          }
+
+          if (!targetMatchesHead) {
+            yield* refreshWorktreeIndexAsync(claimedEntry.path).pipe(Effect.ignore);
+          }
+        }
+
+        if (input.onWorktreeClaimed !== undefined) {
+          yield* Effect.uninterruptible(
+            input.onWorktreeClaimed(claimedEntry.path, effectiveBranch).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  handedOff = true;
+                }),
+              ),
+            ),
+          );
+        } else {
+          handedOff = true;
+        }
+
+        const prewrittenBaseMatches =
+          reusedPrecreatedBranch &&
+          claimedEntry.precreatedBaseBranch !== null &&
+          (baseRefIsHead
+            ? resolvedHeadBase !== null &&
+              resolvedHeadBase.baseRef === claimedEntry.precreatedBaseRef
+            : trimmedBaseRef === claimedEntry.precreatedBaseBranch ||
+              trimmedBaseRef === claimedEntry.precreatedBaseRef ||
+              `refs/heads/${trimmedBaseRef}` === claimedEntry.precreatedBaseRef);
+
+        const resolvedBaseRefName =
+          prewrittenBaseMatches && claimedEntry.precreatedBaseBranch !== null
+            ? claimedEntry.precreatedBaseBranch
+            : baseRefIsHead
+              ? (resolvedHeadBase?.branchName ?? null)
+              : trimmedBaseRef.length > 0
+                ? trimmedBaseRef
+                : claimedEntry.precreatedBaseBranch;
+        recordFreshClaimedWorktreeMetadata({
+          path: claimedEntry.path,
+          realPath: claimedEntry.realPath,
+          refName: effectiveBranch,
+          baseRefName: resolvedBaseRefName,
+          headPath: claimedEntry.headPath,
+          hasPrimaryRemote: claimedEntry.hasPrimaryRemote,
+          claimedAtMs: performance.now(),
+        });
+
+        // Write branch base metadata asynchronously only when warm pre-write did not already match.
+        if (input.baseRefName.length > 0 && !prewrittenBaseMatches) {
+          const claimedBranch = effectiveBranch;
+          const repoRoot = input.repoRoot;
+          const baseRefName = input.baseRefName;
+          const capturedHeadBase = baseRefIsHead ? resolvedHeadBase : undefined;
           runFork(
             Effect.sleep(Duration.millis(STANDBY_POST_CLAIM_BOOKKEEPING_DELAY_MS)).pipe(
               Effect.andThen(
-                deleteLocalBranchBestEffort(claimedEntry.repoRoot, claimedEntry.precreatedBranch),
+                Effect.gen(function* () {
+                  const base =
+                    capturedHeadBase !== undefined
+                      ? capturedHeadBase
+                      : yield* resolveBranchBase(repoRoot, baseRefName);
+                  if (base === null) return;
+                  yield* writeConfigValue({
+                    cwd: repoRoot,
+                    key: branchBaseConfigKey(claimedBranch),
+                    value: base.branchName,
+                  });
+                  if (base.baseRef.startsWith("refs/remotes/")) {
+                    yield* writeConfigValue({
+                      cwd: repoRoot,
+                      key: `branch.${claimedBranch}.t3-merge-base-ref`,
+                      value: base.baseRef,
+                    });
+                  }
+                }),
               ),
+              Effect.ignore,
               Effect.forkIn(scope),
             ),
           );
         }
 
-        if (!targetMatchesHead) {
-          yield* refreshWorktreeIndexAsync(claimedEntry.path).pipe(Effect.ignore);
-        }
-      }
-
-      if (input.onWorktreeClaimed !== undefined) {
-        yield* Effect.uninterruptible(input.onWorktreeClaimed(claimedEntry.path, effectiveBranch));
-      }
-
-      const trimmedBaseRef = input.baseRefName.trim();
-      const prewrittenBaseMatches =
-        reusedPrecreatedBranch &&
-        claimedEntry.precreatedBaseBranch !== null &&
-        (trimmedBaseRef === "HEAD" ||
-          trimmedBaseRef === "@" ||
-          trimmedBaseRef === claimedEntry.precreatedBaseBranch ||
-          trimmedBaseRef === claimedEntry.precreatedBaseRef ||
-          `refs/heads/${trimmedBaseRef}` === claimedEntry.precreatedBaseRef);
-
-      const resolvedBaseRefName =
-        prewrittenBaseMatches && claimedEntry.precreatedBaseBranch !== null
-          ? claimedEntry.precreatedBaseBranch
-          : trimmedBaseRef.length > 0 && trimmedBaseRef !== "HEAD" && trimmedBaseRef !== "@"
-            ? trimmedBaseRef
-            : claimedEntry.precreatedBaseBranch;
-      recordFreshClaimedWorktreeMetadata({
-        path: claimedEntry.path,
-        realPath: claimedEntry.realPath,
-        refName: effectiveBranch,
-        baseRefName: resolvedBaseRefName,
-        headPath: claimedEntry.headPath,
-        hasPrimaryRemote: claimedEntry.hasPrimaryRemote,
-        claimedAtMs: performance.now(),
-      });
-
-      // Write branch base metadata asynchronously only when warm pre-write did not already match.
-      if (input.baseRefName.length > 0 && !prewrittenBaseMatches) {
-        const claimedBranch = effectiveBranch;
-        const repoRoot = input.repoRoot;
-        const baseRefName = input.baseRefName;
-        runFork(
-          Effect.sleep(Duration.millis(STANDBY_POST_CLAIM_BOOKKEEPING_DELAY_MS)).pipe(
-            Effect.andThen(
-              Effect.gen(function* () {
-                const base = yield* resolveBranchBase(repoRoot, baseRefName);
-                if (base === null) return;
-                yield* writeConfigValue({
-                  cwd: repoRoot,
-                  key: branchBaseConfigKey(claimedBranch),
-                  value: base.branchName,
-                });
-                if (base.baseRef.startsWith("refs/remotes/")) {
-                  yield* writeConfigValue({
-                    cwd: repoRoot,
-                    key: `branch.${claimedBranch}.t3-merge-base-ref`,
-                    value: base.baseRef,
-                  });
+        return {
+          worktree: {
+            path: claimedEntry.path,
+            realPath: claimedEntry.realPath,
+            refName: effectiveBranch,
+          },
+          headSha: targetSha,
+        };
+      }).pipe(
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit) && !handedOff
+            ? Effect.sync(() => {
+                releasePendingClaimOnAbort();
+                if (
+                  !checkoutStarted &&
+                  !worktreeMissing &&
+                  !disposed &&
+                  !readyByRepo.has(repoKey)
+                ) {
+                  readyByRepo.set(repoKey, claimedEntry);
+                  return;
                 }
-              }),
-            ),
-            Effect.ignore,
-            Effect.forkIn(scope),
-          ),
-        );
-      }
-
-      return {
-        worktree: {
-          path: claimedEntry.path,
-          realPath: claimedEntry.realPath,
-          refName: effectiveBranch,
-        },
-        headSha: targetSha,
-      };
+                const extraBranch =
+                  checkoutBranch !== null && checkoutBranch !== claimedEntry.precreatedBranch
+                    ? checkoutBranch
+                    : null;
+                runFork(
+                  cleanupUnclaimedWorktree(
+                    claimedEntry.repoRoot,
+                    claimedEntry.path,
+                    claimedEntry.realPath,
+                    claimedEntry.precreatedBranch,
+                  ).pipe(
+                    Effect.andThen(
+                      extraBranch !== null
+                        ? deleteLocalBranchBestEffort(claimedEntry.repoRoot, extraBranch)
+                        : Effect.void,
+                    ),
+                    Effect.forkIn(scope),
+                  ),
+                );
+              })
+            : Effect.void,
+        ),
+      );
     },
   );
 

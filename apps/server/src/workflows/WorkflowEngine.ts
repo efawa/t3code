@@ -1435,14 +1435,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       // midway: the engine would go on with a cancelled run, or its parent wait forever.
       const endedNow = yield* Effect.uninterruptible(
         Effect.gen(function* () {
-          if (!(yield* store.runEnded(runId, "cancelled", reason ?? null, null))) return false;
+          needsRecovery = true;
+          if (!(yield* store.runEnded(runId, "cancelled", reason ?? null, null))) {
+            needsRecovery = false;
+            return false;
+          }
           if (engine !== undefined) yield* withEngine(engine.interrupt(runId));
           yield* ended(runId);
           yield* placesFreed;
           return true;
         }),
       );
-      if (endedNow) needsRecovery = true;
       if (endedNow && stopNow) {
         needsRecovery = yield* stopSteps(runId);
       }

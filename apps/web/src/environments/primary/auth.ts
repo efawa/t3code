@@ -20,6 +20,7 @@ import {
 } from "@t3tools/shared/remote";
 
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
+import { isPrimaryEnvironmentStartingError } from "./target";
 import { runPrimaryHttp } from "../../lib/runtime";
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
@@ -301,8 +302,15 @@ function waitForBootstrapRetry(delayMs: number): Promise<void> {
 }
 
 function isTransientBootstrapError(error: unknown): boolean {
+  if (isPrimaryEnvironmentStartingError(error)) {
+    return true;
+  }
   if (isPrimaryEnvironmentRequestError(error)) {
-    return TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status) || isTransportError(error.cause);
+    return (
+      TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status) ||
+      isTransportError(error.cause) ||
+      isPrimaryEnvironmentStartingError(error.cause)
+    );
   }
 
   if (error instanceof TypeError) {

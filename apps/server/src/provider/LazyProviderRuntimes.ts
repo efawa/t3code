@@ -6,6 +6,7 @@ import type * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/Op
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -13,6 +14,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import * as ProviderProcesses from "../process/providerProcesses.ts";
+import { forkParked } from "../serverActivation.ts";
 
 type OpenCodeRuntimeEnv =
   | Exclude<Layer.Services<typeof OpenCodeRuntime.layer>, OpenCodeServerLedger.OpenCodeServerLedger>
@@ -85,26 +87,71 @@ export const layer: Layer.Layer<LazyProviderRuntimes, never, LazyProviderRuntime
       const scope = yield* Effect.scope;
       const services = yield* Effect.context<LazyProviderRuntimesEnv>();
       const config = yield* ServerConfig.ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
+      const openCodeLedgerMutex = yield* Semaphore.make(1);
       const openCodeMutex = yield* Semaphore.make(1);
       const cursorMutex = yield* Semaphore.make(1);
+      let cachedOpenCodeLedger:
+        | readonly [
+            typeof OpenCodeServerLedger.OpenCodeServerLedger,
+            OpenCodeServerLedger.OpenCodeServerLedger["Service"],
+          ]
+        | undefined;
       let cachedOpenCode: OpenCodeRuntimeEntry | undefined;
       let cachedCursor: CursorSupportEntry | undefined;
+
+      const getOpenCodeLedger = openCodeLedgerMutex.withPermits(1)(
+        Effect.gen(function* () {
+          if (cachedOpenCodeLedger !== undefined) return cachedOpenCodeLedger;
+          const ledgerMod = yield* Effect.tryPromise({
+            try: () => import("@t3tools/provider-opencode/server/OpenCodeServerLedger"),
+            catch: (cause) => new LazyProviderRuntimeLoadError({ runtime: "opencode", cause }),
+          });
+          const built = yield* Layer.buildWithScope(
+            ledgerMod.layer({ stateDir: config.stateDir }),
+            scope,
+          ).pipe(Effect.provideContext(services));
+          cachedOpenCodeLedger = [
+            ledgerMod.OpenCodeServerLedger,
+            Context.get(built, ledgerMod.OpenCodeServerLedger),
+          ] as const;
+          return cachedOpenCodeLedger;
+        }),
+      );
+
+      // Reap orphaned OpenCode servers from a prior crash even if OpenCode is currently disabled,
+      // without importing the OpenCode ledger when no ledger files exist.
+      const openCodeLedgerDir = path.join(config.stateDir, "opencode-servers");
+      yield* forkParked(
+        fileSystem.readDirectory(openCodeLedgerDir).pipe(
+          Effect.orElseSucceed((): ReadonlyArray<string> => []),
+          Effect.flatMap((entries) =>
+            entries.some((entry) => /^\d+\.json$/.test(entry))
+              ? getOpenCodeLedger.pipe(
+                  Effect.asVoid,
+                  Effect.catch((cause) =>
+                    Effect.logWarning("Failed to reap orphaned OpenCode servers.", { cause }),
+                  ),
+                )
+              : Effect.void,
+          ),
+        ),
+      );
 
       const getOpenCodeRuntime: Effect.Effect<OpenCodeRuntimeEntry, LazyProviderRuntimeLoadError> =
         openCodeMutex.withPermits(1)(
           Effect.gen(function* () {
             if (cachedOpenCode !== undefined) return cachedOpenCode;
-            const [runtimeMod, ledgerMod] = yield* Effect.tryPromise({
-              try: () =>
-                Promise.all([
-                  import("@t3tools/provider-opencode/server/OpenCodeRuntime"),
-                  import("@t3tools/provider-opencode/server/OpenCodeServerLedger"),
-                ]),
-              catch: (cause) => new LazyProviderRuntimeLoadError({ runtime: "opencode", cause }),
-            });
+            const [runtimeMod, [ledgerTag, ledgerService]] = yield* Effect.all([
+              Effect.tryPromise({
+                try: () => import("@t3tools/provider-opencode/server/OpenCodeRuntime"),
+                catch: (cause) => new LazyProviderRuntimeLoadError({ runtime: "opencode", cause }),
+              }),
+              getOpenCodeLedger,
+            ]);
             const built = yield* Layer.buildWithScope(
-              runtimeMod.layer.pipe(Layer.provide(ledgerMod.layer({ stateDir: config.stateDir }))),
+              runtimeMod.layer.pipe(Layer.provide(Layer.succeed(ledgerTag, ledgerService))),
               scope,
             ).pipe(Effect.provideContext(services));
             cachedOpenCode = [

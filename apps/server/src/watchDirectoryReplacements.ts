@@ -124,6 +124,7 @@ export const watchDirectoryPath = (
   directory: string,
   watchChild: Stream.Stream<void>,
   consumeMissingObservation: Effect.Effect<boolean>,
+  missingObserved?: Queue.Dequeue<void>,
 ) => {
   const entry = NodePath.resolve(directory);
   let parentWatchFailed = false;
@@ -191,11 +192,27 @@ export const watchDirectoryPath = (
                 let nextRetryAtMs = 0;
                 let pollBackoffSeconds = 1;
                 let armingChecked = false;
+                let recheckMissing = false;
+                if (missingObserved !== undefined) {
+                  yield* Effect.forever(
+                    Queue.take(missingObserved).pipe(
+                      Effect.tap(() =>
+                        Effect.sync(() => {
+                          recheckMissing = true;
+                          wakeNow();
+                        }),
+                      ),
+                    ),
+                  ).pipe(Effect.forkScoped);
+                }
                 const runProbe = Effect.gen(function* () {
                   const nowMs = yield* Clock.currentTimeMillis;
                   const current = yield* identity;
                   // A catalog read can see the path missing even if both probes see the same inode.
                   const sawMissing = Boolean(current) && (yield* consumeMissingObservation);
+                  if (Boolean(current)) {
+                    recheckMissing = false;
+                  }
                   const replaced = previous !== undefined && current !== previous;
                   const firstProbe = previous === undefined;
                   previous = current;
@@ -223,7 +240,8 @@ export const watchDirectoryPath = (
                   let current = initial.current;
                   while (true) {
                     const needsRetry = childEnded && Boolean(current);
-                    const needsFallbackPoll = parentWatchFailed || isSymlinkIdentity(current);
+                    const needsFallbackPoll =
+                      parentWatchFailed || isSymlinkIdentity(current) || recheckMissing;
                     if (!armingChecked) {
                       // One post-startup probe catches macOS parent-watch arming races.
                       yield* Queue.take(wake).pipe(Effect.timeoutOption("1 second"));

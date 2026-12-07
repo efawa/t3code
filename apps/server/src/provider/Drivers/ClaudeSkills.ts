@@ -1047,6 +1047,9 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
   const home = yield* HostProcess.HomeDirectory;
   const env = environment ?? process.env;
   const configDirPath = yield* resolveClaudeConfigDirPath(config, env, cwd);
+  const accountConfigPath = yield* claudeAccountConfigPath(
+    config.homePath.trim() || env.CLAUDE_CONFIG_DIR?.trim() ? configDirPath : undefined,
+  );
   const nowMs = yield* Clock.currentTimeMillis;
   const caches = getSkillCaches(fileSystem);
   const canUseSettledCache = nowMs >= SKILL_CACHE_SETTLE_MS;
@@ -1054,6 +1057,7 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
     platform,
     home,
     configDirPath,
+    accountConfigPath,
     cwd ?? "",
     config.launchArgs ?? "",
     env.CLAUDE_CONFIG_DIR ?? "",
@@ -1086,6 +1090,8 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
   }
 
   const watchedPaths = new Set<string>([configDirPath]);
+  const mustExistPaths = new Set<string>();
+  const observedPreStats = new Map<string, PathStatSnapshot>();
   if (cwd !== undefined) watchedPaths.add(cwd);
 
   const {
@@ -1096,6 +1102,9 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
     syncedSkillsHidden,
     envContentsByPath,
   } = yield* readSkillSettings(configDirPath, cwd, env, watchedPaths);
+  for (const settingsPath of envContentsByPath.keys()) {
+    mustExistPaths.add(settingsPath);
+  }
   const managedDirectory = claudeManagedDirectory(path, platform, env);
   const syncedPluginsDir = path.join(configDirPath, "plugins", "synced");
   watchedPaths.add(syncedPluginsDir);
@@ -1103,6 +1112,9 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
   const hasSyncedPlugins =
     !syncedPluginsHidden &&
     (yield* fileSystem.exists(syncedPluginsDir).pipe(Effect.orElseSucceed(() => false)));
+  if (hasSyncedPlugins) {
+    mustExistPaths.add(syncedPluginsDir);
+  }
   const syncedBucket = hasSyncedPlugins
     ? yield* resolveSyncedPluginBucket(config, configDirPath, env, watchedPaths)
     : undefined;
@@ -1178,6 +1190,9 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
           : yield* fileSystem
               .readDirectory(root.directory)
               .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+        if (entries.length > 0) {
+          mustExistPaths.add(root.directory);
+        }
         const sortedEntries = [...entries].sort();
         const resolvedEntries = yield* Effect.forEach(
           sortedEntries,
@@ -1187,17 +1202,25 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
                 ? path.join(root.directory, "SKILL.md")
                 : path.join(root.directory, entry, "SKILL.md");
               watchedPaths.add(skillPath);
+              let preStat: PathStatSnapshot | undefined;
               if (canUseSettledCache) {
                 const cachedFrontmatter = caches.frontmatter.get(skillPath);
                 if (cachedFrontmatter !== undefined) {
                   const currentStat = yield* readPathStatSnapshot(fileSystem, skillPath);
+                  preStat = currentStat;
                   if (
                     statSnapshotsMatch(currentStat, cachedFrontmatter.stat) &&
                     isPathStatSettled(currentStat, nowMs)
                   ) {
+                    if (currentStat.exists) {
+                      mustExistPaths.add(skillPath);
+                      observedPreStats.set(skillPath, currentStat);
+                    }
                     return { entry, skillPath, frontmatter: cachedFrontmatter.frontmatter };
                   }
                   caches.frontmatter.delete(skillPath);
+                } else {
+                  preStat = yield* readPathStatSnapshot(fileSystem, skillPath);
                 }
               }
               const contents = yield* fileSystem
@@ -1206,14 +1229,22 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
               if (contents === undefined) {
                 return { entry, skillPath, frontmatter: undefined };
               }
+              mustExistPaths.add(skillPath);
+              if (preStat !== undefined) {
+                observedPreStats.set(skillPath, preStat);
+              }
               const frontmatter = parseSkillFrontmatter(contents);
-              if (canUseSettledCache) {
-                const stat = yield* readPathStatSnapshot(fileSystem, skillPath);
-                if (isPathStatSettled(stat, nowMs)) {
+              if (canUseSettledCache && preStat !== undefined && preStat.exists) {
+                const postStat = yield* readPathStatSnapshot(fileSystem, skillPath);
+                if (
+                  postStat.exists &&
+                  statSnapshotsMatch(preStat, postStat) &&
+                  isPathStatSettled(postStat, nowMs)
+                ) {
                   setBoundedMapEntry(
                     caches.frontmatter,
                     skillPath,
-                    { stat, frontmatter },
+                    { stat: postStat, frontmatter },
                     MAX_SKILL_FRONTMATTER_CACHE_ENTRIES,
                   );
                 }
@@ -1300,7 +1331,14 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
       (watchedPath, index) => [watchedPath, watchedStats[index]!] as const,
     );
     const completedAtMs = yield* Clock.currentTimeMillis;
-    if (snapshotPairs.every(([, stat]) => isPathStatSettled(stat, completedAtMs))) {
+    const allConsistentAndSettled = snapshotPairs.every(([watchedPath, stat]) => {
+      if (!isPathStatSettled(stat, completedAtMs)) return false;
+      if (mustExistPaths.has(watchedPath) && !stat.exists) return false;
+      const before = observedPreStats.get(watchedPath);
+      if (before !== undefined && !statSnapshotsMatch(before, stat)) return false;
+      return true;
+    });
+    if (allConsistentAndSettled) {
       setBoundedMapEntry(
         caches.discovery,
         cacheKey,

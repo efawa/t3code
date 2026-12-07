@@ -7,6 +7,7 @@ import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 import * as RelayTracing from "@t3tools/shared/relayTracing";
 import * as PrimaryEnvironmentHttpClient from "../environments/primary/httpClient";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
+import { resolvePrimaryEnvironmentHttpUrl } from "../environments/primary/target";
 
 import * as Dpop from "../cloud/dpop";
 import * as ManagedRelayLayer from "../cloud/managedRelayLayer";
@@ -42,16 +43,36 @@ type RuntimeLayerSource =
   | typeof ClientTracer.layer
   | ReturnType<typeof ManagedRelayLayer.layer>;
 
-const primaryHttpRuntime = ManagedRuntime.make(
-  PrimaryEnvironmentHttpClient.layer.pipe(Layer.provide(PrimaryEnvironmentHttpLayer.layer)),
-);
+let cachedPrimaryHttpRuntime: {
+  readonly baseUrl: string;
+  readonly runtime: ManagedRuntime.ManagedRuntime<
+    PrimaryEnvironmentHttpClient.PrimaryEnvironmentHttpClient,
+    never
+  >;
+} | null = null;
 
 export type PrimaryHttpEffectRunner = <A, E>(
   effect: Effect.Effect<A, E, PrimaryEnvironmentHttpClient.PrimaryEnvironmentHttpClient>,
 ) => Promise<A>;
 
-const livePrimaryHttpRunner: PrimaryHttpEffectRunner = (effect) =>
-  primaryHttpRuntime.runPromise(effect);
+const livePrimaryHttpRunner: PrimaryHttpEffectRunner = async (effect) => {
+  const baseUrl = resolvePrimaryEnvironmentHttpUrl("/");
+  if (cachedPrimaryHttpRuntime === null || cachedPrimaryHttpRuntime.baseUrl !== baseUrl) {
+    const previous = cachedPrimaryHttpRuntime;
+    cachedPrimaryHttpRuntime = {
+      baseUrl,
+      runtime: ManagedRuntime.make(
+        PrimaryEnvironmentHttpClient.layerForBaseUrl(baseUrl).pipe(
+          Layer.provide(PrimaryEnvironmentHttpLayer.layer),
+        ),
+      ),
+    };
+    if (previous !== null) {
+      void previous.runtime.dispose();
+    }
+  }
+  return cachedPrimaryHttpRuntime.runtime.runPromise(effect);
+};
 
 let primaryHttpRunner = livePrimaryHttpRunner;
 

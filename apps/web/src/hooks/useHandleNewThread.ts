@@ -374,6 +374,7 @@ export function createNewThreadHandler(router: AnyRouter) {
         } else {
           openDraftThread(openDraftInput);
         }
+        applyProjectFile?.(emptyStoredDraftThread.draftId);
         const opened = {
           draftId: emptyStoredDraftThread.draftId,
           threadId: emptyStoredDraftThread.threadId,
@@ -386,7 +387,6 @@ export function createNewThreadHandler(router: AnyRouter) {
           useComposerDraftStore
             .getState()
             .clearPendingDraftNavigation?.(emptyStoredDraftThread.draftId);
-          applyProjectFile?.(emptyStoredDraftThread.draftId);
           return opened;
         }
         const runNavigation = () => {
@@ -400,7 +400,6 @@ export function createNewThreadHandler(router: AnyRouter) {
           ) {
             return;
           }
-          applyProjectFile?.(emptyStoredDraftThread.draftId);
           return Promise.resolve(
             router.navigate({
               to: "/draft/$draftId",
@@ -490,6 +489,7 @@ export function createNewThreadHandler(router: AnyRouter) {
           optimisticNavigation: { fromRouteKey: routeTargetKey(currentRouteTarget) },
         });
       });
+      defaultEnvMode?.applyProjectFile(draftId);
       const runNavigation = () => {
         const draftState = useComposerDraftStore.getState();
         const pending = draftState.pendingDraftNavigation;
@@ -501,7 +501,6 @@ export function createNewThreadHandler(router: AnyRouter) {
         ) {
           return;
         }
-        defaultEnvMode?.applyProjectFile(draftId);
         return Promise.resolve(
           router.navigate({
             to: "/draft/$draftId",

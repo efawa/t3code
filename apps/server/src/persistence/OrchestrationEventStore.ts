@@ -592,6 +592,7 @@ const makeEventStore = Effect.gen(function* () {
             encoded.type === "message.updated" && encoded.payload.role === "assistant"
               ? {
                   key: `${event.type}:${encoded.payload.id}`,
+                  id: encoded.payload.id,
                   textLength: encoded.payload.text.length,
                   streaming: encoded.payload.streaming,
                 }
@@ -600,6 +601,7 @@ const makeEventStore = Effect.gen(function* () {
                     encoded.payload.type === "reasoning")
                 ? {
                     key: `${event.type}:${encoded.payload.id}`,
+                    id: encoded.payload.id,
                     textLength: encoded.payload.text.length,
                     streaming: encoded.payload.streaming,
                   }
@@ -609,6 +611,7 @@ const makeEventStore = Effect.gen(function* () {
             const previousHint = streamingTextHints.get(streamingText.key);
             if (
               previousHint !== undefined &&
+              previousHint.sequence < row.sequence &&
               previousHint.textLength >= STREAMING_TEXT_COMPACT_MIN_CHARS &&
               streamingText.textLength >= previousHint.textLength
             ) {
@@ -627,6 +630,8 @@ const makeEventStore = Effect.gen(function* () {
                   AND aggregate_kind = 'thread'
                   AND stream_id = ${event.threadId}
                   AND event_type = ${event.type}
+                  AND application_event_version = 2
+                  AND json_extract(payload_json, '$.id') = ${streamingText.id}
                   AND json_type(payload_json, '$.textPrefixLength') IS NULL
                   AND json_type(payload_json, '$.streaming') = 'true'
                   AND substr(

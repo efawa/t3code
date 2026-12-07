@@ -68,6 +68,46 @@ const CLAUDE_FAST_JSON_ENV: Readonly<Record<string, string>> = {
   CLAUDE_CODE_DISABLE_WORKFLOWS: "1",
 };
 
+const CLAUDE_FAST_JSON_AUTH_KEYS = [
+  "apiKeyHelper",
+  "awsAuthRefresh",
+  "awsCredentialExport",
+  "forceLoginMethod",
+  "forceLoginOrgUUID",
+] as const;
+
+function extractFastJsonUserAuthSettings(
+  userSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!userSettings) return undefined;
+  let extracted: Record<string, unknown> | undefined;
+  for (const key of CLAUDE_FAST_JSON_AUTH_KEYS) {
+    if (userSettings[key] !== undefined) {
+      extracted ??= {};
+      extracted[key] = userSettings[key];
+    }
+  }
+  return extracted;
+}
+
+function extractFastJsonUserEnv(
+  userSettings: Record<string, unknown> | undefined,
+  preserveConfiguredHome: boolean,
+): Record<string, string> {
+  const rawEnv = userSettings?.env;
+  if (!Predicate.isObject(rawEnv)) return {};
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(rawEnv)) {
+    if (preserveConfiguredHome && key === "CLAUDE_CONFIG_DIR") continue;
+    if (typeof value === "string") {
+      result[key] = value;
+    } else if (typeof value === "number" || typeof value === "boolean") {
+      result[key] = String(value);
+    }
+  }
+  return result;
+}
+
 /**
  * Settings for an investigation, which runs with `--setting-sources ""`: the user's settings file
  * and the launch argument's settings as Claude Code would merge them, keeping from `permissions`
@@ -306,16 +346,26 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         (cause) => new TextGenerationError({ operation, detail: cause.message, cause }),
       ),
     );
+    const userSettings = yield* readClaudeUserSettings(
+      claudeSettings,
+      workingDirectory,
+      claudeEnvironment,
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    const fastJsonUserAuthSettings = investigate
+      ? undefined
+      : extractFastJsonUserAuthSettings(userSettings);
+    const fastJsonUserEnv = investigate
+      ? undefined
+      : extractFastJsonUserEnv(userSettings, claudeSettings.homePath.trim().length > 0);
     const settings = {
       ...(investigate
-        ? investigationSettings(
-            yield* readClaudeUserSettings(claudeSettings, workingDirectory, claudeEnvironment).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              Effect.provideService(Path.Path, path),
-            ),
-            launchArgSettings,
-          )
-        : launchArgSettings),
+        ? investigationSettings(userSettings, launchArgSettings)
+        : fastJsonUserAuthSettings !== undefined
+          ? deepMerge(fastJsonUserAuthSettings, launchArgSettings ?? {})
+          : launchArgSettings),
       disableAllHooks: true,
       ...(typeof thinking === "boolean" ? { alwaysThinkingEnabled: thinking } : {}),
       ...(fastMode ? { fastMode: true } : {}),
@@ -327,16 +377,22 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       "Failed to encode Claude CLI settings.",
     );
     // The user's settings can hold credentials; a file keeps them out of the process list.
-    const settingsArgument = investigate
-      ? yield* fileSystem
-          .makeTempFileScoped({ prefix: "t3code-claude-settings-", suffix: ".json" })
-          .pipe(
-            Effect.tap((filePath) => fileSystem.writeFileString(filePath, settingsJson)),
-            Effect.mapError((cause) =>
-              normalizeCliError("claude", operation, cause, "Failed to write Claude CLI settings"),
-            ),
-          )
-      : settingsJson;
+    const settingsArgument =
+      investigate || fastJsonUserAuthSettings !== undefined
+        ? yield* fileSystem
+            .makeTempFileScoped({ prefix: "t3code-claude-settings-", suffix: ".json" })
+            .pipe(
+              Effect.tap((filePath) => fileSystem.writeFileString(filePath, settingsJson)),
+              Effect.mapError((cause) =>
+                normalizeCliError(
+                  "claude",
+                  operation,
+                  cause,
+                  "Failed to write Claude CLI settings",
+                ),
+              ),
+            )
+        : settingsJson;
 
     // `claude -p` accepts images only as content blocks of a stream-json user message.
     const apiModelId = resolveClaudeCatalogApiModelId(catalog, resolvedModelSelection);
@@ -364,6 +420,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         ? claudeEnvironment
         : {
             ...claudeEnvironment,
+            ...fastJsonUserEnv,
             ...CLAUDE_FAST_JSON_ENV,
           };
       const spawnCommand = yield* resolveSpawnCommand(

@@ -44,6 +44,7 @@ import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import {
+  LOCAL_ENVIRONMENT_TOPOLOGY_CHANGED_CHANNEL,
   MENU_ACTION_CHANNEL,
   QUIT_SHORTCUT_CHANNEL,
   SNAP_SHOT_EVENT_CHANNEL,
@@ -185,6 +186,7 @@ export class DesktopWindow extends Context.Service<
     readonly zoomMain: (direction: MainWindowZoomDirection) => Effect.Effect<void>;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
+    readonly notifyLocalEnvironmentTopologyChanged?: Effect.Effect<void>;
   }
 >()("@t3tools/desktop/window/DesktopWindow") {}
 
@@ -1634,6 +1636,11 @@ export const make = Effect.gen(function* () {
     createMain: createMain.pipe(Effect.flatMap(requireWindow)),
     ensureMain: ensureMain.pipe(Effect.flatMap(requireWindow)),
     revealOrCreateMain,
+    notifyLocalEnvironmentTopologyChanged: dispatchRendererEvent(
+      LOCAL_ENVIRONMENT_TOPOLOGY_CHANGED_CHANNEL,
+      undefined,
+      { reveal: false },
+    ).pipe(Effect.ignoreCause),
     revealFromRenderer: Effect.fn("desktop.window.revealFromRenderer")(function* (webContentsId) {
       if (yield* Ref.get(desktopState.quitting)) return;
       const window = yield* electronWindow.main;

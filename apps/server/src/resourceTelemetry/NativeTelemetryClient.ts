@@ -175,6 +175,7 @@ export interface NativeTelemetryClientHealth {
   readonly lastSampleAt: Option.Option<DateTime.Utc>;
   readonly lastError: Option.Option<string>;
   readonly restartCount: number;
+  readonly generation?: number;
   readonly sampleIntervalMs: number;
 }
 
@@ -228,6 +229,7 @@ interface ClientState {
   readonly lastSampleAt: Option.Option<DateTime.Utc>;
   readonly lastError: Option.Option<string>;
   readonly restartCount: number;
+  readonly generation: number;
 }
 
 export interface CollectionControl {
@@ -251,6 +253,7 @@ const initialState: ClientState = {
   lastSampleAt: Option.none(),
   lastError: Option.none(),
   restartCount: 0,
+  generation: 0,
 };
 
 function toHealth(state: ClientState, sampleIntervalMs: number): NativeTelemetryClientHealth {
@@ -260,6 +263,7 @@ function toHealth(state: ClientState, sampleIntervalMs: number): NativeTelemetry
     lastSampleAt: state.lastSampleAt,
     lastError: state.lastError,
     restartCount: state.restartCount,
+    generation: state.generation,
     sampleIntervalMs,
   };
 }
@@ -666,7 +670,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
         hello: Option.none(),
       }));
       yield* publishHealth;
-      const generation = (yield* Ref.get(state)).restartCount;
+      const generation = (yield* Ref.get(state)).generation;
 
       const helloDeferred = yield* Deferred.make<ResourceMonitorHelloEvent>();
       const eventFiber = yield* handle.stdout.pipe(
@@ -815,6 +819,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
           handle: Option.none(),
           hello: Option.none(),
           lastError: Option.none(),
+          generation: current.generation + 1,
         }));
         yield* publishHealth;
         continue;
@@ -834,6 +839,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
         hello: Option.none(),
         lastError: Option.some(errorMessage(error)),
         restartCount: current.restartCount + 1,
+        generation: current.generation + 1,
       }));
       yield* publishHealth;
       yield* failPending(error);
@@ -1273,7 +1279,7 @@ export const layer = Layer.effect(NativeTelemetryClient, make());
 export const layerTest = (
   overrides: Partial<NativeTelemetryClient["Service"]> = {},
 ): Layer.Layer<NativeTelemetryClient> => {
-  const health =
+  const health: Effect.Effect<NativeTelemetryClientHealth> =
     overrides.health ??
     Effect.succeed({
       status: "unavailable" as const,
@@ -1281,6 +1287,7 @@ export const layerTest = (
       lastSampleAt: Option.none<DateTime.Utc>(),
       lastError: Option.some("Resource monitor test implementation is unavailable."),
       restartCount: 0,
+      generation: 0,
       sampleIntervalMs: IDLE_SAMPLE_INTERVAL_MS,
     });
   return Layer.succeed(

@@ -40,6 +40,10 @@ function notify(): void {
   }
 }
 
+export function getPendingThreadNavigation(): PendingThreadNavigation | null {
+  return pendingNavigation;
+}
+
 export function getPendingThreadNavigationId(): number | null {
   return pendingNavigation?.id ?? null;
 }

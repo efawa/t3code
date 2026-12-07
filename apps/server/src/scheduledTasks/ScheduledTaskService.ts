@@ -1806,8 +1806,7 @@ export const layer = Layer.effect(
         scheduleUnchanged ? existingTask.schedule : null,
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,
-      );
-      yield* notifyChanged;
+      ).pipe(Effect.ensuring(notifyChanged));
       return { task: (yield* findTask(id)) ?? task };
     });
 
@@ -1850,11 +1849,11 @@ export const layer = Layer.effect(
         Effect.mapError((cause) =>
           taskError("Could not update schedule task.", { taskId: input.id, cause }),
         ),
+        Effect.ensuring(notifyChanged),
       );
       if (updated.length === 0) {
         return yield* taskError("Schedule task not found.", { taskId: input.id });
       }
-      yield* notifyChanged;
       return {
         task: { ...existing, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now) },
       };

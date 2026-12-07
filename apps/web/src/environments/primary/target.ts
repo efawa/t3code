@@ -70,6 +70,17 @@ export class PrimaryEnvironmentDisabledError extends Schema.TaggedError<PrimaryE
   }
 }
 
+export class PrimaryEnvironmentStartingError extends Schema.TaggedError<PrimaryEnvironmentStartingError>()(
+  "PrimaryEnvironmentStartingError",
+  {},
+) {
+  override get message(): string {
+    return "The local environment endpoint is still starting.";
+  }
+}
+
+export const isPrimaryEnvironmentStartingError = Schema.is(PrimaryEnvironmentStartingError);
+
 export interface PrimaryEnvironmentTarget {
   readonly source: PrimaryEnvironmentTargetSource;
   readonly target: {
@@ -274,9 +285,12 @@ export function resolvePrimaryEnvironmentHttpUrl(
   pathname: string,
   searchParams?: Record<string, string>,
 ): string {
+  if (isLocalEnvironmentDisabled()) {
+    throw new PrimaryEnvironmentDisabledError();
+  }
   const primaryTarget = readPrimaryEnvironmentTarget();
   if (!primaryTarget) {
-    throw new PrimaryEnvironmentDisabledError();
+    throw new PrimaryEnvironmentStartingError();
   }
 
   const url = parseTargetUrl({

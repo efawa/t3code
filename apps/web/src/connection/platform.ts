@@ -850,6 +850,7 @@ const layerPlatformConnectionSource = Layer.effect(
         registrations.push(cached.registration);
       }
 
+      const retainedAfterRefreshFailure = new Set<string>();
       if (topologyRead._tag === "Failure") {
         yield* Effect.logWarning("Could not read the desktop-local backend topology.", {
           cause: topologyRead.cause,
@@ -883,6 +884,7 @@ const layerPlatformConnectionSource = Layer.effect(
                 nowEpochMs,
               )
             ) {
+              retainedAfterRefreshFailure.add(bootstrap.id);
               next.set(bootstrap.id, cached);
               registrations.push(cached.registration);
             }
@@ -932,6 +934,7 @@ const layerPlatformConnectionSource = Layer.effect(
               nowEpochMs,
             )
           ) {
+            retainedAfterRefreshFailure.add(bootstrap.id);
             next.set(bootstrap.id, cached);
             registrations.push(cached.registration);
           }
@@ -971,18 +974,20 @@ const layerPlatformConnectionSource = Layer.effect(
             nextPollDelayMs = Math.min(nextPollDelayMs, PLATFORM_POLL_INTERVAL_MS);
           }
         }
-        for (const entry of next.values()) {
+        const scheduleNowEpochMs = yield* Clock.currentTimeMillis;
+        for (const [id, entry] of next.entries()) {
           if (entry.refreshAtEpochMs !== undefined) {
+            const minDelayMs = retainedAfterRefreshFailure.has(id) ? PLATFORM_POLL_INTERVAL_MS : 0;
             nextPollDelayMs = Math.min(
               nextPollDelayMs,
-              Math.max(PLATFORM_POLL_INTERVAL_MS, entry.refreshAtEpochMs - nowEpochMs),
+              Math.max(minDelayMs, entry.refreshAtEpochMs - scheduleNowEpochMs),
             );
           }
         }
         for (const rejectedEntry of currentRejected.values()) {
           nextPollDelayMs = Math.min(
             nextPollDelayMs,
-            Math.max(PLATFORM_POLL_INTERVAL_MS, rejectedEntry.retryAtEpochMs - nowEpochMs),
+            Math.max(0, rejectedEntry.retryAtEpochMs - scheduleNowEpochMs),
           );
         }
       }
@@ -1013,6 +1018,7 @@ const layerPlatformConnectionSource = Layer.effect(
               if (typeof window !== "undefined") {
                 window.addEventListener("focus", triggerWake);
                 window.addEventListener("online", triggerWake);
+                window.addEventListener("t3:desktop-topology-changed", triggerWake);
                 // The desktop bearer IPC resolves as soon as the local backend is ready; wake
                 // discovery right away instead of waiting for the next backoff step.
                 if (typeof window.desktopBridge?.getLocalEnvironmentBearerToken === "function") {
@@ -1038,6 +1044,7 @@ const layerPlatformConnectionSource = Layer.effect(
                 if (typeof window !== "undefined") {
                   window.removeEventListener("focus", triggerWake);
                   window.removeEventListener("online", triggerWake);
+                  window.removeEventListener("t3:desktop-topology-changed", triggerWake);
                 }
                 if (typeof document !== "undefined") {
                   document.removeEventListener("visibilitychange", onVisibilityChange);

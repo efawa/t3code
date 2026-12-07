@@ -506,6 +506,7 @@ interface TimelineInstanceCache {
   listOpening: TimelineListOpening;
   positionedVisitToken: number;
   settledVisitToken: number;
+  fullListVisitToken: number;
   tailRowsCache: TailWindowRowsCache | null;
   observedLatestRun: {
     readonly identity: string;
@@ -519,6 +520,13 @@ function markTimelineInstanceSettled(slot: object, token: number): void {
   const cached = timelineInstanceCache.get(slot);
   if (cached !== undefined) {
     cached.settledVisitToken = token;
+  }
+}
+
+function markTimelineInstanceFullList(slot: object, token: number): void {
+  const cached = timelineInstanceCache.get(slot);
+  if (cached !== undefined) {
+    cached.fullListVisitToken = token;
   }
 }
 
@@ -575,6 +583,9 @@ function resolveTimelineTailRows(
   const tailRowsInput: MessagesTimelineRowsInput = {
     ...fullRowsInput,
     timelineEntries: slicedEntries,
+    ...(slicedEntries.length < timelineEntries.length
+      ? { threadStartCheckpointAvailable: false }
+      : {}),
   };
   if (
     derivedCache !== null &&
@@ -942,6 +953,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       positionedVisitToken:
         initialListState.rememberedPosition?.atEnd === false || findOpen ? 0 : 1,
       settledVisitToken: 0,
+      fullListVisitToken: 0,
       tailRowsCache: null,
       observedLatestRun: {
         identity: listIdentityKey,
@@ -1312,8 +1324,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
   // If cachedFullRows is evicted or invalidated mid-expansion, finish expanding rather than
   // reinterpreting a row count against the larger entry count and shrinking backward.
   const tailWindowExpanded =
-    sameVisitTailState !== null &&
-    (sameVisitTailState.expanded || sameVisitTailState.unit !== tailWindowUnit);
+    instanceCache.fullListVisitToken === visitToken ||
+    (sameVisitTailState !== null &&
+      (sameVisitTailState.expanded || sameVisitTailState.unit !== tailWindowUnit));
   const activeTailEntryCount =
     sameVisitTailState !== null && sameVisitTailState.unit === tailWindowUnit
       ? sameVisitTailState.entryCount
@@ -1841,8 +1854,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
     count: 0,
     active: false,
   });
+  const hasTimelineEntries = timelineEntries.length > 0;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the viewport anchored to the bottom and fulfills pending top/minimap jumps as a long thread expands from its Frame 0 tail window
   useLayoutEffect(() => {
+    if (!useInitialTailWindow && hasTimelineEntries) {
+      markTimelineInstanceFullList(instanceSlot, visitToken);
+    }
     const previous = previousTailWindowRef.current;
     previousTailWindowRef.current = {
       visitToken,
@@ -1898,6 +1915,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     anchoredEndSpace,
     citationPositioning,
     findActive,
+    hasTimelineEntries,
+    instanceSlot,
     listRef,
     liveFollowEnabled,
     scheduleMinimapRefresh,

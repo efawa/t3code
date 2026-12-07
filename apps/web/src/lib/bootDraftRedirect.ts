@@ -306,7 +306,15 @@ export async function reconcileBootDraftAfterCacheHydration(router: AppRouter): 
 
   const activeTarget = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
   if (provisional !== null) {
-    if (activeTarget?.kind !== "draft" || activeTarget.draftId !== provisional.draftId) return;
+    if (
+      activeTarget?.kind !== "draft" ||
+      activeTarget.draftId !== provisional.draftId ||
+      composerDraftHasUserContent(
+        useComposerDraftStore.getState().getComposerDraft(provisional.draftId),
+      )
+    ) {
+      return;
+    }
   } else if (
     router.state.location.pathname !== "/" ||
     !router.state.matches.some((match) => match.routeId === "/_chat")
@@ -319,10 +327,7 @@ export async function reconcileBootDraftAfterCacheHydration(router: AppRouter): 
   if (provisional !== null && next.draftId === provisional.draftId) return;
 
   if (provisional !== null && provisional.createdNew) {
-    const store = useComposerDraftStore.getState();
-    if (!composerDraftHasUserContent(store.getComposerDraft(provisional.draftId))) {
-      store.clearDraftThread(provisional.draftId);
-    }
+    useComposerDraftStore.getState().clearDraftThread(provisional.draftId);
   }
   await router.navigate({
     to: "/draft/$draftId",

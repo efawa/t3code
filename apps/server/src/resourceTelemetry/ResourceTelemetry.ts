@@ -201,7 +201,7 @@ export const make = Effect.fn("resourceTelemetry.resourceTelemetry.make")(functi
     counters: emptyTelemetryCounters(),
     latest: initialSnapshot,
     lastNativeSequence: 0,
-    lastNativeGeneration: initialNativeHealth.restartCount,
+    lastNativeGeneration: initialNativeHealth.generation ?? initialNativeHealth.restartCount,
   });
   const liveState = yield* Ref.make<LiveTelemetryState>({
     retainCount: 0,
@@ -246,7 +246,8 @@ export const make = Effect.fn("resourceTelemetry.resourceTelemetry.make")(functi
         const incomingNativeSnapshot = input.nativeSnapshot;
         if (
           incomingNativeSnapshot &&
-          (incomingNativeSnapshot.generation < nativeHealth.restartCount ||
+          (incomingNativeSnapshot.generation <
+            (nativeHealth.generation ?? nativeHealth.restartCount) ||
             incomingNativeSnapshot.generation < current.lastNativeGeneration ||
             (incomingNativeSnapshot.generation === current.lastNativeGeneration &&
               incomingNativeSnapshot.snapshot.sequence <= current.lastNativeSequence))

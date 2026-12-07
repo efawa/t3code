@@ -273,9 +273,9 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
 
   yield* Effect.scoped(
     Effect.gen(function* () {
-      let lost = lock.replacedDuringAcquire;
+      let status: "ok" | "lost" | "retry" = lock.replacedDuringAcquire ? "lost" : "ok";
       let statWarningLogged = false;
-      const checkLock = Effect.gen(function* () {
+      const checkLock: Effect.Effect<"ok" | "lost" | "retry"> = Effect.gen(function* () {
         // Closing another descriptor for this inode releases SQLite's POSIX locks. Stat by path only.
         // Off the event loop: a synchronous stat freezes the server until the volume answers.
         const current = yield* Effect.promise(() =>
@@ -292,17 +292,17 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
             );
             statWarningLogged = true;
           }
-          return false;
+          return "retry";
         }
         statWarningLogged = false;
-        return (
-          current === undefined ||
+        return current === undefined ||
           current.dev !== lock.identity.dev ||
           current.ino !== lock.identity.ino
-        );
+          ? "lost"
+          : "ok";
       });
 
-      if (!lost) {
+      if (status !== "lost") {
         const lockName = NodePath.basename(lockPath);
         const watchEvents = yield* Queue.sliding<void>(1);
         let watchFailed = false;
@@ -334,14 +334,16 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
             }),
         );
         // Catch any replacement between acquiring the lock and arming fs.watch.
-        lost = yield* checkLock;
-        while (!lost) {
+        status = yield* checkLock;
+        while (status !== "lost") {
           if (watchFailed) {
             yield* Effect.sleep("60 seconds");
+          } else if (status === "retry") {
+            yield* Queue.take(watchEvents).pipe(Effect.timeoutOption("60 seconds"));
           } else {
             yield* Queue.take(watchEvents);
           }
-          lost = yield* checkLock;
+          status = yield* checkLock;
         }
       }
       yield* Effect.logError(

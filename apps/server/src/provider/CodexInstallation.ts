@@ -180,6 +180,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   const updateCheckGate = yield* Semaphore.make(1);
   const leases = new Map<string, number>();
   let running: { readonly operationId: string; readonly fiber: Fiber.Fiber<void> } | undefined;
+  let mutationGeneration = 0;
   let upstream: CodexReleaseAsset | null = null;
   let upstreamCheckedAt: number | null = null;
 
@@ -808,7 +809,14 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
         const current = yield* SubscriptionRef.get(state);
         if (isRunning(current)) return current;
         if (yield* reuseLocal()) return yield* SubscriptionRef.get(state);
-        const installedVersion = yield* keptInstall(managedVersion(current));
+        const activeManagedVersion =
+          managedVersion(current) ??
+          (yield* readRecord(activePath, ActiveRelease).pipe(
+            Effect.flatMap((active) => completedRelease(active.version)),
+            Effect.map((installed) => installed.version),
+            Effect.orElseSucceed(() => null),
+          ));
+        const installedVersion = yield* keptInstall(activeManagedVersion);
         const release = selectManagedRelease(installedVersion, asset, upstream);
         if (!release && installedVersion === null) {
           return yield* installationError(
@@ -816,6 +824,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
             `OpenAI does not publish a Codex runtime for ${platform}-${arch}. Use a supported remote environment or a custom executable.`,
           );
         }
+        mutationGeneration += 1;
         const operationId = yield* random.uuidV4();
         const next: ProviderInstallState = {
           ...current,
@@ -900,6 +909,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
                 );
             }
           }
+          mutationGeneration += 1;
           yield* fs.remove(managedDirectory, { recursive: true, force: true });
           yield* SubscriptionRef.update(
             state,
@@ -930,8 +940,10 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   );
 
   const runStartupDiscovery = Effect.gen(function* () {
+    const discoveryGeneration = mutationGeneration;
+    const isStale = () => discoveryGeneration !== mutationGeneration;
     yield* Effect.gen(function* () {
-      if (isRunning(yield* SubscriptionRef.get(state))) return;
+      if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
       // Shared-home installs do not refresh parent mtimes; remove only staging directories far older than the 45-minute download cap.
       let canRemove = false;
       if (yield* fs.exists(managedDirectory)) {
@@ -940,6 +952,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
           .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
         const now = yield* Clock.currentTimeMillis;
         for (const entry of entries) {
+          if (isStale()) return;
           if (!entry.startsWith(".install-") && !entry.startsWith(".active-")) continue;
           const target = path.join(managedDirectory, entry);
           const info = yield* fs.stat(target).pipe(Effect.option);
@@ -949,39 +962,43 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
             onSome: (date) => date.getTime(),
           });
           if (now - modifiedAt < STAGING_STALE_AFTER_MS) continue;
+          if (isStale()) return;
           yield* fs.remove(target, { recursive: true, force: true }).pipe(Effect.ignore);
         }
         // Keep the empty root to avoid racing new staging directories; unreadable roots remain removable.
         const remaining = yield* fs.readDirectory(managedDirectory).pipe(Effect.option);
         canRemove = Option.isNone(remaining) || remaining.value.length > 0;
       }
-      yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove }));
-      if (isRunning(yield* SubscriptionRef.get(state))) return;
+      if (isStale()) return;
+      yield* SubscriptionRef.update(state, (current) =>
+        isStale() || isRunning(current) ? current : { ...current, canRemove },
+      );
+      if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
       if (yield* reuseLocal()) return;
-      if (isRunning(yield* SubscriptionRef.get(state))) return;
+      if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
       if (!(yield* fs.exists(activePath))) return;
       const active = yield* readRecord(activePath, ActiveRelease);
       const installed = yield* completedRelease(active.version);
       const kept = yield* keptInstall(installed.version);
-      if (isRunning(yield* SubscriptionRef.get(state))) return;
-      yield* SubscriptionRef.update(
-        state,
-        (current) =>
-          ({
-            ...current,
-            ...offer(kept),
-            installedVersion: installed.version,
-            executablePath: installed.executablePath,
-            source: "managed",
-          }) satisfies ProviderInstallState,
+      if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
+      yield* SubscriptionRef.update(state, (current) =>
+        isStale() || isRunning(current)
+          ? current
+          : ({
+              ...current,
+              ...offer(kept),
+              installedVersion: installed.version,
+              executablePath: installed.executablePath,
+              source: "managed",
+            } satisfies ProviderInstallState),
       );
       // A supported older runtime still resolves, so a raised pin needs its own update.
-      if (asset && compareSemverVersions(installed.version, asset.version) < 0)
+      if (!isStale() && asset && compareSemverVersions(installed.version, asset.version) < 0)
         yield* start.pipe(Effect.ignore);
     }).pipe(
       Effect.catch(() =>
         SubscriptionRef.update(state, (current) =>
-          isRunning(current)
+          isStale() || isRunning(current)
             ? current
             : ({
                 ...current,
@@ -993,7 +1010,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     );
 
     // A startup install prunes when it activates; pruning now could delete the release it is verifying.
-    if (!isRunning(yield* SubscriptionRef.get(state))) yield* pruneInactiveReleases;
+    if (!isStale() && !isRunning(yield* SubscriptionRef.get(state))) yield* pruneInactiveReleases;
   });
 
   if (options.deferStartup) {

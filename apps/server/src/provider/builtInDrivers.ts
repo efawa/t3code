@@ -24,16 +24,20 @@ import { PiSettings } from "@t3tools/provider-pi/settings";
 import {
   defaultProviderContinuationIdentity,
   type AnyProviderDriver,
+  type ProviderContinuationIdentity,
   type ProviderDriver,
+  type ProviderDriverCreateInput,
   type ProviderDriverMetadata,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import { buildServerProvider } from "@t3tools/provider-core/server/snapshotProbe";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Function from "effect/Function";
@@ -41,9 +45,12 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import * as ServerConfig from "../config.ts";
+import { resolveManagedCodexHomeLayout } from "./CodexManagedHome.ts";
 import type { AntigravityDriverEnv } from "./Drivers/AntigravityDriver.ts";
 import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import type { CodexDriverEnv } from "./Drivers/CodexDriver.ts";
+import { codexContinuationIdentity, resolveCodexHomeLayout } from "./Drivers/CodexHomeLayout.ts";
 import { ProviderDriverError } from "./Errors.ts";
 import * as LazyProviderRuntimes from "./LazyProviderRuntimes.ts";
 
@@ -55,12 +62,15 @@ const makeDisabledProviderInstance = Effect.fn("BuiltInDrivers.makeDisabledProvi
     readonly instanceId: ProviderInstance["instanceId"];
     readonly displayName: string | undefined;
     readonly accentColor: string | undefined;
+    readonly continuationIdentity?: ProviderContinuationIdentity;
   }): Effect.fn.Return<ProviderInstance> {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
-    const continuationIdentity = defaultProviderContinuationIdentity({
-      driverKind: input.driverKind,
-      instanceId: input.instanceId,
-    });
+    const continuationIdentity =
+      input.continuationIdentity ??
+      defaultProviderContinuationIdentity({
+        driverKind: input.driverKind,
+        instanceId: input.instanceId,
+      });
     const disabledSnapshot = withInstanceIdentity({
       instanceId: input.instanceId,
       driverKind: input.driverKind,
@@ -142,17 +152,20 @@ const makeDisabledProviderInstance = Effect.fn("BuiltInDrivers.makeDisabledProvi
   },
 );
 
-interface LazyProviderDriverSpec<Config, InnerR> {
+interface LazyProviderDriverSpec<Config, InnerR, DisabledR = never> {
   readonly driverKind: ProviderDriverKind;
   readonly metadata: ProviderDriverMetadata;
   readonly configSchema: Schema.Codec<Config, unknown>;
   readonly defaultConfig: () => Config;
   readonly disabledMessage: string;
   readonly load: () => Promise<ProviderDriver<Config, InnerR, any>>;
+  readonly resolveDisabledContinuationIdentity?: (
+    input: ProviderDriverCreateInput<Config>,
+  ) => Effect.Effect<ProviderContinuationIdentity, never, DisabledR>;
 }
 
 function makeLazyProviderDriverWithRuntime<Config, InnerR, OuterR>(
-  spec: LazyProviderDriverSpec<Config, InnerR> & {
+  spec: LazyProviderDriverSpec<Config, InnerR, OuterR> & {
     readonly provideRuntime: (
       effect: Effect.Effect<ProviderInstance, ProviderDriverError, InnerR | Scope.Scope>,
       instanceId: ProviderInstance["instanceId"],
@@ -172,6 +185,10 @@ function makeLazyProviderDriverWithRuntime<Config, InnerR, OuterR>(
     defaultConfig: spec.defaultConfig,
     create: Effect.fn(`${spec.driverKind}Driver.create`)(function* (input) {
       if (!input.enabled) {
+        const continuationIdentity =
+          spec.resolveDisabledContinuationIdentity !== undefined
+            ? yield* spec.resolveDisabledContinuationIdentity(input)
+            : undefined;
         return yield* makeDisabledProviderInstance({
           driverKind: spec.driverKind,
           metadata: spec.metadata,
@@ -179,6 +196,7 @@ function makeLazyProviderDriverWithRuntime<Config, InnerR, OuterR>(
           instanceId: input.instanceId,
           displayName: input.displayName,
           accentColor: input.accentColor,
+          ...(continuationIdentity !== undefined ? { continuationIdentity } : {}),
         });
       }
       const driver = yield* Effect.tryPromise({
@@ -197,7 +215,7 @@ function makeLazyProviderDriverWithRuntime<Config, InnerR, OuterR>(
 }
 
 function makeLazyProviderDriver<Config, R>(
-  spec: LazyProviderDriverSpec<Config, R>,
+  spec: LazyProviderDriverSpec<Config, R, R>,
 ): ProviderDriver<Config, R> {
   return makeLazyProviderDriverWithRuntime<Config, R, R>({
     ...spec,
@@ -222,6 +240,29 @@ export const LazyCodexDriver = makeLazyProviderDriver<CodexSettings, CodexDriver
   defaultConfig: () => decodeCodexSettings({}),
   disabledMessage: "Codex is disabled in T3 Code settings.",
   load: () => import("./Drivers/CodexDriver.ts").then((mod) => mod.CodexDriver),
+  resolveDisabledContinuationIdentity: Effect.fn("CodexDriver.resolveDisabledContinuationIdentity")(
+    function* (input) {
+      if (input.config.setupMode === "managed") {
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const layout = yield* resolveManagedCodexHomeLayout(
+          serverConfig.stateDir,
+          input.instanceId,
+          input.config,
+        );
+        return codexContinuationIdentity(layout);
+      }
+      const processEnv = yield* mergeProviderInstanceEnvironment(
+        input.environment,
+        yield* HostProcess.Environment,
+      );
+      const environmentHome = processEnv.CODEX_HOME;
+      const homeConfig =
+        !input.config.homePath.trim() && environmentHome?.trim()
+          ? { ...input.config, homePath: environmentHome }
+          : input.config;
+      return codexContinuationIdentity(yield* resolveCodexHomeLayout(homeConfig));
+    },
+  ),
 });
 
 type LazyCursorDriverEnv =

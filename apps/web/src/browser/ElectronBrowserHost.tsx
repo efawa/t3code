@@ -110,24 +110,33 @@ function openLinkInPreview({ tabId, url, background }: DesktopPreviewOpenLinkEve
   });
 }
 
+let activeElectronBrowserHostDispose: (() => void) | null = null;
+
 /** App-lifetime listeners for the desktop preview bridge: annotation theme, agent pointer, links. */
 export function startElectronBrowserHost(): () => void {
   const preview = window.desktopBridge?.preview;
   if (!preview) return () => {};
-  const disposers = [
-    startAnnotationThemeSync(preview),
-    preview.onPointerEvent((event) => {
-      useBrowserPointerStore.getState().apply(event);
-    }),
-    preview.onOpenLink(openLinkInPreview),
-    preview.onTunnelAccessRequest(({ requestId, environmentId }) => {
-      void readPreviewTunnelUrl(environmentId).then((url) =>
-        preview.resolveTunnelAccess(requestId, url),
-      );
-    }),
-  ];
+  if (activeElectronBrowserHostDispose === null) {
+    const disposers = [
+      startAnnotationThemeSync(preview),
+      preview.onPointerEvent((event) => {
+        useBrowserPointerStore.getState().apply(event);
+      }),
+      preview.onOpenLink(openLinkInPreview),
+      preview.onTunnelAccessRequest(({ requestId, environmentId }) => {
+        void readPreviewTunnelUrl(environmentId).then((url) =>
+          preview.resolveTunnelAccess(requestId, url),
+        );
+      }),
+    ];
+    activeElectronBrowserHostDispose = () => {
+      for (const dispose of disposers) dispose();
+    };
+  }
   return () => {
-    for (const dispose of disposers) dispose();
+    const dispose = activeElectronBrowserHostDispose;
+    activeElectronBrowserHostDispose = null;
+    dispose?.();
   };
 }
 

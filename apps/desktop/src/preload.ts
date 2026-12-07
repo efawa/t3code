@@ -291,6 +291,15 @@ window.addEventListener("languagechange", () => {
 
 const RENDERER_IDLE_COMPACT_EVENT = "t3:renderer-idle-compact";
 const DESKTOP_IDLE_COMPACT_CHANNEL = "t3:desktop:idle-compact";
+const DESKTOP_TOPOLOGY_CHANGED_EVENT = "t3:desktop-topology-changed";
+const invalidateCachedLocalEnvironmentBootstraps = () => {
+  cachedLocalEnvironmentBootstraps = undefined;
+  cachedLocalEnvironmentBootstrapsExpiresAt = 0;
+};
+ipcRenderer.on(IpcChannels.LOCAL_ENVIRONMENT_TOPOLOGY_CHANGED_CHANNEL, () => {
+  invalidateCachedLocalEnvironmentBootstraps();
+  window.dispatchEvent(new Event(DESKTOP_TOPOLOGY_CHANGED_EVENT));
+});
 window.addEventListener(RENDERER_IDLE_COMPACT_EVENT, () => {
   try {
     webFrame.clearCache();
@@ -516,9 +525,20 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   getAdvertisedEndpoints: () => ipcRenderer.invoke(IpcChannels.GET_ADVERTISED_ENDPOINTS_CHANNEL),
   getWslState: () => ipcRenderer.invoke(IpcChannels.GET_WSL_STATE_CHANNEL),
   setWslBackendEnabled: (enabled) =>
-    ipcRenderer.invoke(IpcChannels.SET_WSL_BACKEND_ENABLED_CHANNEL, enabled),
-  setWslDistro: (distro) => ipcRenderer.invoke(IpcChannels.SET_WSL_DISTRO_CHANNEL, distro),
-  setWslOnly: (enabled) => ipcRenderer.invoke(IpcChannels.SET_WSL_ONLY_CHANNEL, enabled),
+    ipcRenderer.invoke(IpcChannels.SET_WSL_BACKEND_ENABLED_CHANNEL, enabled).finally(() => {
+      invalidateCachedLocalEnvironmentBootstraps();
+      window.dispatchEvent(new Event(DESKTOP_TOPOLOGY_CHANGED_EVENT));
+    }),
+  setWslDistro: (distro) =>
+    ipcRenderer.invoke(IpcChannels.SET_WSL_DISTRO_CHANNEL, distro).finally(() => {
+      invalidateCachedLocalEnvironmentBootstraps();
+      window.dispatchEvent(new Event(DESKTOP_TOPOLOGY_CHANGED_EVENT));
+    }),
+  setWslOnly: (enabled) =>
+    ipcRenderer.invoke(IpcChannels.SET_WSL_ONLY_CHANNEL, enabled).finally(() => {
+      invalidateCachedLocalEnvironmentBootstraps();
+      window.dispatchEvent(new Event(DESKTOP_TOPOLOGY_CHANGED_EVENT));
+    }),
   pickFolder: (options) => ipcRenderer.invoke(IpcChannels.PICK_FOLDER_CHANNEL, options),
   toLocalBackendPath: (backendId, path) =>
     ipcRenderer.invoke(IpcChannels.TO_LOCAL_BACKEND_PATH_CHANNEL, { backendId, path }),

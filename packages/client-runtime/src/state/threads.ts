@@ -454,7 +454,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     retained?.sequence ??
     Option.match(cached, { onNone: () => 0, onSome: (snapshot) => snapshot.snapshotSequence });
   const initialState: EnvironmentThreadState = retained
-    ? (precomputedInitialState ?? cachedThreadState(retained.state))
+    ? precomputedInitialState !== undefined && precomputedInitialState === retained.cachedState
+      ? precomputedInitialState
+      : cachedThreadState(retained.state)
     : {
         data: cachedThread,
         status: statusWithoutLiveData(cachedThread),
@@ -1634,10 +1636,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   // A client-trimmed cache copy (hasMoreHistory without a server historyCursor) also requests
   // a fresh authoritative snapshot after displaying its cached tail immediately.
   const forceSnapshot = yield* Ref.make(
-    Option.exists(
-      cached,
-      (snapshot) => snapshot.hasMoreHistory === true && (snapshot.historyCursor ?? null) === null,
-    ) ||
+    (initialState.history.hasMoreHistory && initialState.history.historyCursor === null) ||
       Option.exists(cachedThread, (thread) =>
         thread.subagents.some((subagent) => isOrchestrationV2WorkActive(subagent.status)),
       ),

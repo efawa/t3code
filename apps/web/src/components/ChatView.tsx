@@ -2378,8 +2378,10 @@ const ChatView = memo(function ChatView(props: ChatViewProps) {
       rememberCheckoutIsRepo(environmentId, gitStatusCwd, liveIsGitRepo, liveGitRefName);
     }
   }, [environmentId, gitStatusCwd, liveIsGitRepo, liveGitRefName]);
-  const knownIsGitRepo = liveIsGitRepo ?? recallCheckoutIsRepo(environmentId, gitStatusCwd);
-  const isGitRepo = knownIsGitRepo ?? true;
+  const knownIsGitRepo =
+    liveIsGitRepo ?? recallCheckoutIsRepo(environmentId, gitStatusCwd, { sessionOnly: true });
+  const isGitRepo = liveIsGitRepo ?? recallCheckoutIsRepo(environmentId, gitStatusCwd) ?? true;
+  const sendIsGitRepo = knownIsGitRepo ?? true;
   // A plain folder holding tracked repositories has turn diffs without being a Git repository.
   const diffAvailable =
     isGitRepo ||
@@ -2971,7 +2973,7 @@ const ChatView = memo(function ChatView(props: ChatViewProps) {
   const rememberedWorktreeRepositories = useRememberedWorktreeRepositories(activeProject ?? null);
   const sendEnvMode = resolveSendEnvMode({
     requestedEnvMode: envMode,
-    isGitRepo,
+    isGitRepo: sendIsGitRepo,
     tracksGitRepositories: worktreeRepositoryChoices.tracksGitRepositories,
   });
   // Only a new thread's draft holds a choice; anything else leaves it to the server's default.
@@ -3788,7 +3790,7 @@ const ChatView = memo(function ChatView(props: ChatViewProps) {
     activeMessageCount,
     isServerThread,
     isLocalDraftThread,
-    isGitRepo,
+    isGitRepo: sendIsGitRepo,
     knownIsGitRepo,
     phase,
     runtimeMode,

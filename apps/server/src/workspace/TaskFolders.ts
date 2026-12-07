@@ -237,6 +237,7 @@ export class TaskFolders extends Context.Service<
     /** The project's layout commands as its `t3.json` holds them now, and whether each is approved. */
     readonly layoutCommands: (
       projectId: ProjectId,
+      options?: { readonly allowPrewarm?: boolean },
     ) => Effect.Effect<WorkspaceLayoutCommandsResult, TaskFolderError>;
   }
 >()("t3/workspace/TaskFolders") {}
@@ -1785,7 +1786,7 @@ const make = Effect.gen(function* () {
 
   const layoutCommands: TaskFolders["Service"]["layoutCommands"] = Effect.fn(
     "TaskFolders.layoutCommands",
-  )(function* (projectId) {
+  )(function* (projectId, options) {
     const project = yield* readProject("read", projectId);
     const layout = yield* worktreeLayout(path.resolve(project.workspaceRoot));
     const declared = (["create", "remove"] as const).flatMap((kind) => {
@@ -1793,6 +1794,7 @@ const make = Effect.gen(function* () {
       return command === undefined ? [] : [{ kind, command }];
     });
     if (
+      options?.allowPrewarm === true &&
       declared.length === 0 &&
       project.trackedFolders.length === 0 &&
       !StandbyWorktreePool.isActiveRepoClaimInFlight(project.workspaceRoot)

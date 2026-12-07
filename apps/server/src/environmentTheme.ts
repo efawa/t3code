@@ -31,6 +31,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -348,6 +349,7 @@ const make = Effect.gen(function* () {
   const changes = yield* PubSub.sliding<PublishedThemes>(1);
   const published = yield* Ref.make<PublishedThemes>({ seq: 0, themes: [] });
   const pathMissing = yield* Ref.make(false);
+  const pathMissingWake = yield* Queue.sliding<void>(1);
   // Serialize read/compare/publish so slow older reads cannot publish with newer sequence numbers.
   const refreshSemaphore = yield* Semaphore.make(1);
   const watcherScope = yield* Scope.make("sequential");
@@ -357,7 +359,9 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const themes = yield* readPublishedThemes(
         environmentThemesDir,
-        Ref.set(pathMissing, true),
+        Ref.set(pathMissing, true).pipe(
+          Effect.andThen(Effect.sync(() => Queue.offerUnsafe(pathMissingWake, undefined))),
+        ),
       ).pipe(Effect.provideService(FileSystem.FileSystem, fs));
       // Compare the whole value so new fields cannot silently miss republishes.
       const [changed, next] = yield* Ref.modify(
@@ -399,6 +403,7 @@ const make = Effect.gen(function* () {
     environmentThemesDir,
     watchDirectory(environmentThemesDir),
     Ref.getAndSet(pathMissing, false),
+    pathMissingWake,
   ).pipe(
     // A save emits several events, and fs.watch can fire before content is flushed.
     Stream.debounce(Duration.millis(100)),

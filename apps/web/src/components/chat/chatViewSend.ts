@@ -54,8 +54,31 @@ import { formatInlineContextReference } from "../../lib/composerContextReference
 
 // Kept per route so a send in flight, and the multiple-model selections, survive
 // ChatView remounting while the user navigates.
-export const draftFanoutSelectionsAtom = Atom.family((_routeKey: string) =>
-  Atom.make<ReadonlyArray<ModelSelection> | null>(null).pipe(Atom.setIdleTTL(3_000)),
+const MAX_DRAFT_FANOUT_SELECTIONS = 16;
+const draftFanoutSelectionsByRouteKey = new Map<string, ReadonlyArray<ModelSelection>>();
+
+function rememberDraftFanoutSelections(
+  routeKey: string,
+  value: ReadonlyArray<ModelSelection> | null,
+): void {
+  draftFanoutSelectionsByRouteKey.delete(routeKey);
+  if (value === null) return;
+  draftFanoutSelectionsByRouteKey.set(routeKey, value);
+  while (draftFanoutSelectionsByRouteKey.size > MAX_DRAFT_FANOUT_SELECTIONS) {
+    const oldestKey = draftFanoutSelectionsByRouteKey.keys().next().value;
+    if (oldestKey === undefined) break;
+    draftFanoutSelectionsByRouteKey.delete(oldestKey);
+  }
+}
+
+export const draftFanoutSelectionsAtom = Atom.family((routeKey: string) =>
+  Atom.writable<ReadonlyArray<ModelSelection> | null, ReadonlyArray<ModelSelection> | null>(
+    () => draftFanoutSelectionsByRouteKey.get(routeKey) ?? null,
+    (ctx, value) => {
+      rememberDraftFanoutSelections(routeKey, value);
+      ctx.setSelf(value);
+    },
+  ).pipe(Atom.setIdleTTL(3_000)),
 );
 const MAX_IDLE_DRAFT_SEND_STATES = 8;
 const draftSendStateByRouteKey = new Map<

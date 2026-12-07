@@ -4047,7 +4047,9 @@ export const layerWsRpc = (
           taskFolders.find(input.worktreePath).pipe(Effect.map((taskFolder) => ({ taskFolder }))),
         [WS_METHODS.workspaceAddTaskFolderRepository]: (input) => taskFolders.addRepository(input),
         [WS_METHODS.workspaceLayoutCommands]: (input) =>
-          taskFolders.layoutCommands(input.projectId),
+          taskFolders.layoutCommands(input.projectId, {
+            allowPrewarm: currentSession.scopes.includes(AuthOrchestrationOperateScope),
+          }),
         // The one place an approval is recorded: a person's client session, behind the scope.
         [WS_METHODS.workspaceApproveLayoutCommands]: (input) =>
           Effect.forEach(

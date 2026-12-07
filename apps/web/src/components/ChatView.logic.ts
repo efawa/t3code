@@ -918,6 +918,8 @@ interface CheckoutHint {
 // Persist recent checkout repo/branch hints so Frame 0 renders the branch strip before live VCS status arrives.
 let sessionCheckoutHints = new Map<string, CheckoutHint>();
 let syncedCheckoutHintsRaw: string | null | undefined;
+// Track live observations from the current session separately so persisted non-repo hints never override send decisions.
+const inSessionCheckoutIsRepo = new Map<string, boolean>();
 
 function checkoutHintKey(environmentId: EnvironmentId, cwd: string): string {
   return JSON.stringify([environmentId, cwd]);
@@ -1049,6 +1051,13 @@ export function rememberCheckoutIsRepo(
   refName?: string | null | undefined,
 ): void {
   const key = checkoutHintKey(environmentId, cwd);
+  inSessionCheckoutIsRepo.delete(key);
+  inSessionCheckoutIsRepo.set(key, isRepo);
+  while (inSessionCheckoutIsRepo.size > MAX_VCS_CHECKOUT_HINTS) {
+    const oldestKey = inSessionCheckoutIsRepo.keys().next().value;
+    if (oldestKey === undefined) break;
+    inSessionCheckoutIsRepo.delete(oldestKey);
+  }
   const existing = readCheckoutHints().get(key);
   const nextRefName = isRepo
     ? refName !== undefined
@@ -1061,10 +1070,14 @@ export function rememberCheckoutIsRepo(
 export function recallCheckoutIsRepo(
   environmentId: EnvironmentId,
   cwd: string | null,
+  options?: { readonly sessionOnly?: boolean },
 ): boolean | undefined {
-  return cwd === null
-    ? undefined
-    : readCheckoutHints().get(checkoutHintKey(environmentId, cwd))?.isRepo;
+  if (cwd === null) return undefined;
+  const key = checkoutHintKey(environmentId, cwd);
+  if (options?.sessionOnly) {
+    return inSessionCheckoutIsRepo.get(key);
+  }
+  return inSessionCheckoutIsRepo.get(key) ?? readCheckoutHints().get(key)?.isRepo;
 }
 
 export function rememberCheckoutBranch(
@@ -1075,6 +1088,15 @@ export function rememberCheckoutBranch(
   const key = checkoutHintKey(environmentId, cwd);
   const existing = readCheckoutHints().get(key);
   const isRepo = refName !== null || (existing?.isRepo ?? true);
+  if (refName !== null) {
+    inSessionCheckoutIsRepo.delete(key);
+    inSessionCheckoutIsRepo.set(key, true);
+    while (inSessionCheckoutIsRepo.size > MAX_VCS_CHECKOUT_HINTS) {
+      const oldestKey = inSessionCheckoutIsRepo.keys().next().value;
+      if (oldestKey === undefined) break;
+      inSessionCheckoutIsRepo.delete(oldestKey);
+    }
+  }
   writeCheckoutHint(key, { isRepo, refName });
 }
 

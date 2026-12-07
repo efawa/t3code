@@ -8,9 +8,13 @@ import { AppAtomRegistryProvider } from "./rpc/atomRegistry";
 import type { AppRouter } from "./router";
 
 const LazyElectronBrowserHost = lazy(() =>
-  import("./browser/ElectronBrowserHost").then((module) => ({
-    default: module.ElectronBrowserHost,
-  })),
+  import("./browser/ElectronBrowserHost").then((module) => {
+    // Register bridge listeners (including tunnel ticket replies) before any hosted webview mounts.
+    module.startElectronBrowserHost();
+    return {
+      default: module.ElectronBrowserHost,
+    };
+  }),
 );
 
 function DeferredElectronBrowserHost() {

@@ -282,6 +282,7 @@ import {
   cancelDeferredRouterNavigation,
   clearPendingThreadNavigation,
   commitPendingThreadNavigation,
+  getPendingThreadNavigation,
   getPendingThreadNavigationId,
   schedulePostPaintRouterNavigation,
   threadRouteTargetKey,
@@ -321,6 +322,7 @@ import {
 declare module "@tanstack/react-router" {
   interface HistoryState {
     sidebarFileDropId?: string;
+    optimisticThreadNavigationId?: number;
   }
 }
 
@@ -1649,6 +1651,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             router.navigate({
               to: "/$environmentId/$threadId",
               params: buildThreadRouteParams(threadRef),
+              state: { optimisticThreadNavigationId: navigationId },
             }),
           ).finally(() => {
             clearPendingThreadNavigation(navigationId);
@@ -1737,7 +1740,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         void schedulePostPaintRouterNavigation(() => {
           if (getPendingThreadNavigationId() !== navigationId) return;
           return Promise.resolve(
-            router.navigate({ to: "/draft/$draftId", params: { draftId } }),
+            router.navigate({
+              to: "/draft/$draftId",
+              params: { draftId },
+              state: { optimisticThreadNavigationId: navigationId },
+            }),
           ).finally(() => {
             clearPendingThreadNavigation(navigationId);
           });
@@ -3350,10 +3357,48 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       if (traversalDirection === null && jumpIndex === null) return;
       if (blockConfirmationShortcut(event)) return;
       if (traversalDirection !== null) {
+        let traversalAnchorRowKey = routeRowKey;
+        if (!isAppModalPage(router.state.location.pathname)) {
+          const actualTarget = resolveThreadRouteTarget(
+            router.state.matches[router.state.matches.length - 1]?.params ?? {},
+          );
+          if (actualTarget !== null) {
+            const actualRouteKey = threadRouteTargetKey(actualTarget);
+            const draftState = useComposerDraftStore.getState();
+            const pendingDraft = draftState.pendingDraftNavigation;
+            if (
+              pendingDraft !== null &&
+              pendingDraft.fromRouteKey === actualRouteKey &&
+              !(actualTarget.kind === "draft" && actualTarget.draftId === pendingDraft.draftId) &&
+              draftState.getDraftSession(pendingDraft.draftId) !== null
+            ) {
+              const rowKey = `draft:${pendingDraft.draftId}`;
+              traversalAnchorRowKey = draftIdByRowKey.has(rowKey) ? rowKey : null;
+            } else {
+              const pendingThread = getPendingThreadNavigation();
+              if (
+                pendingThread !== null &&
+                pendingThread.fromRouteKey === actualRouteKey &&
+                threadRouteTargetKey(pendingThread.target) !== actualRouteKey &&
+                (pendingThread.target.kind === "server" ||
+                  draftState.getDraftSession(pendingThread.target.draftId) !== null)
+              ) {
+                if (pendingThread.target.kind === "draft") {
+                  const rowKey = `draft:${pendingThread.target.draftId}`;
+                  traversalAnchorRowKey = draftIdByRowKey.has(rowKey) ? rowKey : null;
+                } else {
+                  traversalAnchorRowKey = scopedThreadKey(
+                    resolveListedAncestorThreadRef(pendingThread.target.threadRef, threads),
+                  );
+                }
+              }
+            }
+          }
+        }
         navigateToRowKey(
           resolveAdjacentThreadId({
             threadIds: orderedRowKeys,
-            currentThreadId: routeRowKey,
+            currentThreadId: traversalAnchorRowKey,
             direction: traversalDirection,
           }),
         );
@@ -3363,6 +3408,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       navigateToRowKey(orderedRowKeys[jumpIndex] ?? null);
     },
   );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears optimistic thread selection if a router blocker declines the deferred history push
+  useEffect(() => {
+    const unsubscribe = onNavigationBlocked(router.history, (blockedState) => {
+      if (blockedState.optimisticThreadNavigationId !== undefined) {
+        clearPendingThreadNavigation(blockedState.optimisticThreadNavigationId);
+      }
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, [router]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to window keydown for thread navigation shortcuts using the current thread list
   useEffect(() => {
     const onCaptureKeyDown = (event: KeyboardEvent) =>

@@ -399,12 +399,14 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
   });
 
   const directoryMissing = yield* Ref.make(false);
+  const directoryMissingWake = yield* Queue.sliding<void>(1);
   /** Every name in the folder, or the one file. */
   const entries = Effect.gen(function* () {
     // A folder that is not there yet is empty. One that cannot be read just now is not: it
     // fails, and what was loaded stays.
     if (!(yield* fileSystem.exists(directory))) {
       yield* Ref.set(directoryMissing, true);
+      Queue.offerUnsafe(directoryMissingWake, undefined);
       return [];
     }
     if (single) {
@@ -673,7 +675,12 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
           ),
     ),
   );
-  yield* watchDirectoryPath(directory, watchFolder, Ref.getAndSet(directoryMissing, false)).pipe(
+  yield* watchDirectoryPath(
+    directory,
+    watchFolder,
+    Ref.getAndSet(directoryMissing, false),
+    directoryMissingWake,
+  ).pipe(
     Stream.debounce(RELOAD_SETTLE),
     Stream.runForEach(() =>
       lock

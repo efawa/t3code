@@ -1170,9 +1170,15 @@ const startCheckpointWorker = Effect.fnUntraced(function* (
     return worker;
   };
 
+  const walPath = `${filename}-wal`;
+  let scheduled = false;
+  let statInFlight = false;
+  let recheckAfterStat = false;
+
   yield* Effect.addFinalizer(() =>
     Effect.promise(() => {
       closed = true;
+      recheckAfterStat = false;
       clearIdleTimer();
       const current = active;
       active = undefined;
@@ -1181,32 +1187,56 @@ const startCheckpointWorker = Effect.fnUntraced(function* (
     }),
   );
 
-  const walPath = `${filename}-wal`;
-  let scheduled = false;
-  return () => {
-    if (stopped || closed || scheduled) return;
+  const notify = () => {
+    if (stopped || closed) return;
+    if (statInFlight) {
+      recheckAfterStat = true;
+      return;
+    }
+    if (scheduled) return;
     scheduled = true;
     // One check per event-loop turn is enough, however many statements finished in it.
     setImmediate(() => {
       scheduled = false;
       if (stopped || closed) return;
-      let target = active?.worker;
-      if (target === undefined) {
-        let walBytes = 0;
-        try {
-          walBytes = NodeFS.statSync(walPath).size;
-        } catch {
+      const target = active?.worker;
+      if (target !== undefined) {
+        armIdleReap();
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+        target.postMessage(0);
+        return;
+      }
+      if (statInFlight) {
+        recheckAfterStat = true;
+        return;
+      }
+      statInFlight = true;
+      recheckAfterStat = false;
+      NodeFS.stat(walPath, (error, stats) => {
+        statInFlight = false;
+        const shouldRecheck = recheckAfterStat;
+        recheckAfterStat = false;
+        if (stopped || closed) return;
+        const existingWorker = active?.worker;
+        if (existingWorker !== undefined) {
+          armIdleReap();
+          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+          existingWorker.postMessage(0);
           return;
         }
-        if (walBytes < CHECKPOINT_SPAWN_WAL_BYTES) return;
-        target = ensureWorker();
-        if (target === undefined) return;
-      }
-      armIdleReap();
-      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
-      target.postMessage(0);
+        if (error !== null || stats.size < CHECKPOINT_SPAWN_WAL_BYTES) {
+          if (shouldRecheck) notify();
+          return;
+        }
+        const spawned = ensureWorker();
+        if (spawned === undefined) return;
+        armIdleReap();
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+        spawned.postMessage(0);
+      });
     });
   };
+  return notify;
 });
 
 const make = Effect.fn("makeWithDatabase")(function* (

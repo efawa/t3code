@@ -349,7 +349,7 @@ const make = Effect.fn("NodePtyAdapter.make")(function* () {
           architecture,
           cause,
         }),
-    }).pipe(Effect.orDie);
+    });
   });
 
   const ensureSpawnHelperExecutable = ensureNodePtySpawnHelperExecutable().pipe(
@@ -366,7 +366,16 @@ const make = Effect.fn("NodePtyAdapter.make")(function* () {
   return PtyAdapter.PtyAdapter.of({
     spawn: Effect.fn("NodePtyAdapter.spawn")(function* (input) {
       yield* ensureSpawnHelperExecutable;
-      const nodePty = yield* getNodePty();
+      const nodePty = yield* getNodePty().pipe(
+        Effect.mapError(
+          (cause) =>
+            new PtyAdapter.PtySpawnError({
+              adapter: "node-pty",
+              shell: input.shell,
+              cause,
+            }),
+        ),
+      );
       // ConPTY ignores node-pty's name option for TERM; set it explicitly to avoid missing/16-color values.
       const env =
         platform === "win32" && input.env["TERM"] === undefined

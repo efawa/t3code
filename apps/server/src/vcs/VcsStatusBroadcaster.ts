@@ -217,6 +217,7 @@ interface CachedRemoteStatus extends CachedValue<VcsStatusRemoteResult | null> {
 
 interface CachedLocalStatus extends CachedValue<VcsStatusLocalResult> {
   readonly includesBranchChanges: boolean;
+  readonly provisionalFor?: StandbyWorktreePool.FreshClaimedWorktreeMetadata | undefined;
 }
 
 interface CachedVcsStatus {
@@ -495,6 +496,7 @@ export const make = Effect.gen(function* () {
   const headWatchersRef = yield* SynchronizedRef.make(new Map<string, ActiveHeadWatcher>());
   // A refresh that started after a request saw every change that request could mean, so queued
   // callers share it instead of each running git status again.
+  let localRefreshRequestSeq = 0;
   const localRefreshRequests = new Map<string, number>();
   // Upstream details the turn-end refreshLocalStatus just read, handed once to the PR lookup that
   // follows it so the same no-fetch read is not repeated. Any remote write in between drops them.
@@ -648,13 +650,19 @@ export const make = Effect.gen(function* () {
       cwd: string,
       read: { readonly local: VcsStatusLocalResult; readonly includesBranchChanges: boolean },
       observation: number,
-      options?: { publish?: boolean },
+      options?: {
+        publish?: boolean;
+        provisionalFor?: StandbyWorktreePool.FreshClaimedWorktreeMetadata;
+      },
     ) {
       const { local, includesBranchChanges } = read;
-      const nextLocal = {
+      const nextLocal: CachedLocalStatus = {
         fingerprint: fingerprintStatusPart(local),
         value: local,
         includesBranchChanges,
+        ...(options?.provisionalFor !== undefined
+          ? { provisionalFor: options.provisionalFor }
+          : {}),
       };
       const [localChanged, remoteCleared] = yield* Ref.modify(cacheRef, (cache) => {
         const previous = cache.get(cwd) ?? { local: null, remote: null };
@@ -765,30 +773,35 @@ export const make = Effect.gen(function* () {
       };
       const cached = yield* getCachedStatus(cwd);
       if (cached?.local && !options?.reload) {
-        if (cached.local.includesBranchChanges || !wantsBranchChanges(cwd)) {
-          if (watch !== undefined && branchConfirmedUnder.get(cwd) === watch) {
-            return cached.local.value;
-          }
-          if (
-            StandbyWorktreePool.getFreshClaimedWorktreeMetadata(cwd)?.refName ===
-            cached.local.value.refName
-          ) {
-            return confirm(cached.local.value);
-          }
-          const branch = yield* workflow.currentBranch(cwd);
-          if (branch === cached.local.value.refName) return confirm(cached.local.value);
-        } else {
-          const freshClaim = StandbyWorktreePool.getFreshClaimedWorktreeMetadata(cwd);
-          if (freshClaim !== null) {
-            const upgraded = buildFreshClaimLocalStatus(freshClaim, true);
-            const observation = ++branchObservation;
-            yield* updateCachedLocalStatus(
-              cwd,
-              { local: upgraded, includesBranchChanges: true },
-              observation,
-              { publish: false },
-            );
-            return confirm(upgraded);
+        const provisionalValid =
+          cached.local.provisionalFor === undefined ||
+          StandbyWorktreePool.getFreshClaimedWorktreeMetadata(cwd) === cached.local.provisionalFor;
+        if (provisionalValid) {
+          if (cached.local.includesBranchChanges || !wantsBranchChanges(cwd)) {
+            if (watch !== undefined && branchConfirmedUnder.get(cwd) === watch) {
+              return cached.local.value;
+            }
+            if (
+              StandbyWorktreePool.getFreshClaimedWorktreeMetadata(cwd)?.refName ===
+              cached.local.value.refName
+            ) {
+              return confirm(cached.local.value);
+            }
+            const branch = yield* workflow.currentBranch(cwd);
+            if (branch === cached.local.value.refName) return confirm(cached.local.value);
+          } else {
+            const freshClaim = StandbyWorktreePool.getFreshClaimedWorktreeMetadata(cwd);
+            if (freshClaim !== null) {
+              const upgraded = buildFreshClaimLocalStatus(freshClaim, true);
+              const observation = ++branchObservation;
+              yield* updateCachedLocalStatus(
+                cwd,
+                { local: upgraded, includesBranchChanges: true },
+                observation,
+                { publish: false, provisionalFor: freshClaim },
+              );
+              return confirm(upgraded);
+            }
           }
         }
         yield* workflow.invalidateLocalStatus(cwd);
@@ -804,7 +817,7 @@ export const make = Effect.gen(function* () {
             cwd,
             { local, includesBranchChanges: includeBranchChanges },
             observation,
-            { publish: false },
+            { publish: false, provisionalFor: freshClaim },
           );
           return confirm(local);
         }
@@ -837,7 +850,7 @@ export const make = Effect.gen(function* () {
           cwd,
           { local: freshLocal, includesBranchChanges: includeBranchChanges },
           observation,
-          { publish: false },
+          { publish: false, provisionalFor: freshClaim },
         );
         if (watch !== undefined && headGenerations.get(cwd) === generation) {
           branchConfirmedUnder.set(cwd, watch);
@@ -884,7 +897,7 @@ export const make = Effect.gen(function* () {
 
   const refreshLocalStatusCore = Effect.fn("VcsStatusBroadcaster.refreshLocalStatusCore")(
     function* (cwd: string) {
-      const requestedAt = (localRefreshRequests.get(cwd) ?? 0) + 1;
+      const requestedAt = ++localRefreshRequestSeq;
       localRefreshRequests.set(cwd, requestedAt);
       return yield* localRefreshLocks.withLock(
         cwd,
@@ -1746,8 +1759,12 @@ export const make = Effect.gen(function* () {
     fiber = yield* Effect.sleep(FRESH_CLAIM_LOCAL_RECONCILE_DELAY).pipe(
       Effect.andThen(
         Effect.gen(function* () {
+          if (!detailedSubscribers.has(cwd)) {
+            return;
+          }
+          const cached = yield* getCachedStatus(cwd);
           if (
-            !detailedSubscribers.has(cwd) ||
+            cached?.local?.provisionalFor !== freshClaim &&
             StandbyWorktreePool.getFreshClaimedWorktreeMetadata(cwd) !== freshClaim
           ) {
             return;

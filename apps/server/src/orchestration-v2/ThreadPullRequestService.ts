@@ -706,18 +706,16 @@ export const make = Effect.gen(function* () {
             cause: Cause.pretty(cause),
           }).pipe(
             Effect.andThen(
-              request.threadId === null
-                ? DateTime.now.pipe(
-                    Effect.tap((now) =>
-                      Effect.sync(() =>
-                        pullFullSweepDeadlineEarlier(
-                          DateTime.toEpochMillis(now) + ACTIVE_SWEEP_INTERVAL_MS,
-                        ),
-                      ),
+              DateTime.now.pipe(
+                Effect.tap((now) =>
+                  Effect.sync(() =>
+                    pullFullSweepDeadlineEarlier(
+                      DateTime.toEpochMillis(now) + ACTIVE_SWEEP_INTERVAL_MS,
                     ),
-                    Effect.asVoid,
-                  )
-                : Effect.void,
+                  ),
+                ),
+                Effect.asVoid,
+              ),
             ),
           ),
       ),

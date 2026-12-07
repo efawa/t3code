@@ -52,6 +52,7 @@ let electronManagedAuthShellPromise: Promise<ElectronManagedAuthShellComponent |
   null;
 let electronClerkRequested = false;
 let electronClerkActive = false;
+let electronClerkLoadFailed = false;
 let observedElectronClerkAccount: string | null | undefined = undefined;
 let pendingElectronClerkSignInAccount: string | null = null;
 let electronClerkBridgeOwner: symbol | null = null;
@@ -110,15 +111,22 @@ function ensureElectronManagedAuthShellLoaded(): Promise<ElectronManagedAuthShel
     return Promise.resolve(loadedElectronManagedAuthShell);
   }
   if (electronManagedAuthShellPromise === null) {
+    if (electronClerkLoadFailed) {
+      electronClerkLoadFailed = false;
+      notifyElectronClerkListeners();
+    }
     electronManagedAuthShellPromise = import("./ElectronManagedAuthShell")
       .then((module) => {
         loadedElectronManagedAuthShell = module.default;
         electronClerkActive = true;
+        electronClerkLoadFailed = false;
         notifyElectronClerkListeners();
         return module.default;
       })
       .catch(() => {
         electronManagedAuthShellPromise = null;
+        electronClerkLoadFailed = true;
+        notifyElectronClerkListeners();
         return null;
       });
   }
@@ -138,6 +146,7 @@ function requestElectronClerk(): void {
 const readElectronClerkRequested = () => electronClerkRequested;
 const readElectronClerkActive = () => electronClerkActive;
 const readElectronClerkShellLoaded = () => loadedElectronManagedAuthShell !== null;
+const readElectronClerkLoadFailed = () => electronClerkLoadFailed;
 const readElectronClerkBridgeReady = () => electronClerkBridgeSnapshot !== null;
 const readElectronSidebarAvatarHosts = () => electronSidebarAvatarHosts;
 const EMPTY_AVATAR_HOSTS: ReadonlyArray<ElectronSidebarAvatarHostEntry> = [];
@@ -313,6 +322,10 @@ export function DeferredElectronAuthHost() {
   return <LoadedElectronManagedAuthShell publishableKey={publishableKey} />;
 }
 
+export function useElectronClerkLoadFailed(): boolean {
+  return useSyncExternalStore(subscribeElectronClerkState, readElectronClerkLoadFailed, getFalse);
+}
+
 /**
  * Gates Clerk-consuming routes and dialogs on Electron until the single permanent sibling
  * DeferredElectronAuthHost mounts ClerkProvider and publishes its live bridge snapshot.
@@ -324,15 +337,16 @@ export function ElectronClerkBoundary({ children }: { readonly children: ReactNo
     readElectronClerkBridgeReady,
     getFalse,
   );
+  const loadFailed = useElectronClerkLoadFailed();
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- activates the single permanent sibling Electron Clerk host when an on-demand Clerk surface mounts
   useEffect(() => {
-    if (publishableKey !== null && !bridgeReady) {
+    if (publishableKey !== null && !bridgeReady && !loadFailed) {
       requestElectronClerk();
     }
-  }, [publishableKey, bridgeReady]);
+  }, [publishableKey, bridgeReady, loadFailed]);
 
   if (publishableKey === null) return children;
-  if (!bridgeReady) return null;
+  if (!bridgeReady && !loadFailed) return null;
   return children;
 }

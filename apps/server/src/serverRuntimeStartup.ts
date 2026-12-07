@@ -623,10 +623,16 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     // Park at 0 wakeups/s and 0 SQLite queries when auto-pull is disabled across all projects.
     const autoPullOnFetchInterval = Effect.gen(function* () {
       const [settings, interval] = yield* Effect.all([
-        serverSettings.getSettings,
+        serverSettings.getSettings.pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("Failed to read settings for automatic pull", { cause }),
+          ),
+          Effect.orElseSucceed(() => undefined),
+        ),
         automaticFetchInterval,
       ]);
       if (
+        settings !== undefined &&
         (Duration.isZero(interval) || !hasAnyAutoPullEnabled(settings)) &&
         settingsChangesEffect !== undefined
       ) {
