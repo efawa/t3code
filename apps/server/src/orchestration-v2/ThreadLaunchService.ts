@@ -622,13 +622,10 @@ const make = Effect.gen(function* () {
     yield* Effect.gen(function* () {
       let streamAfterSequence = afterSequence;
       if (streamAfterSequence === undefined) {
-        const [currentSequence, projection] = yield* Effect.all(
-          [
-            threads.getThreadEventSequence(threadId),
-            threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] }),
-          ],
-          { concurrency: "unbounded" },
-        );
+        const currentSequence = yield* threads.getThreadEventSequence(threadId);
+        const projection = yield* threads.getThreadRecords(threadId, ["runs"], {
+          runIds: [runId],
+        });
         const status = projection.runs.find((run) => run.id === runId)?.status;
         if (status === undefined || isTerminalRunStatus(status)) return;
         streamAfterSequence = currentSequence;
@@ -1173,8 +1170,6 @@ const make = Effect.gen(function* () {
         input.workspaceStrategy.type === "existing_worktree"
           ? input.workspaceStrategy.worktreePath
           : null;
-      let freshCleanWorktreeHeadSha: string | null = null;
-      let freshCleanWorktreeRealPath: string | null = null;
       const worktreesDirectory = projectSettings?.worktreesDirectory ?? "";
       const hasReadyStandby =
         input.workspaceStrategy.type === "worktree" &&
@@ -1328,10 +1323,9 @@ const make = Effect.gen(function* () {
             onWorktreeClaimed: onStandbyClaimed,
           });
         }
+        let usedCachedBaseVerification = false;
         if (claimedStandby !== null) {
           claimedStandbyWorktree = true;
-          freshCleanWorktreeHeadSha = claimedStandby.headSha;
-          freshCleanWorktreeRealPath = claimedStandby.worktree.realPath;
         } else {
           if (hasReadyStandby) {
             if (runId !== null) {
@@ -1354,15 +1348,32 @@ const make = Effect.gen(function* () {
               stopBranchName = Fiber.interrupt(branchName);
             }
           }
+          const resolveFallbackBase = Effect.gen(function* () {
+            const remoteName =
+              remote?.remoteName ??
+              (yield* git
+                .resolvePrimaryRemoteName(project.workspaceRoot)
+                .pipe(Effect.orElseSucceed(() => null)));
+            return yield* worktreeFallbackBase(project.workspaceRoot, remoteName).pipe(
+              Effect.orElseSucceed(() => null),
+            );
+          });
           // `:/text` bases are commit searches, not refs; `hasCommit` treats the appended
           // `^{commit}` as part of the pattern (same guard as checkWorktreeBase).
-          // Skip the duplicate git rev-parse when checkWorktreeBase just verified startRef.
+          // Skip the duplicate git rev-parse when checkWorktreeBase just verified startRef
+          // (restricted to single-repo worktrees where ref_not_found can invalidate and retry).
           const nowMs = yield* Clock.currentTimeMillis;
+          usedCachedBaseVerification =
+            taskPlan === null &&
+            projectIsRepository &&
+            !fetchedBase &&
+            !startRef.startsWith(":") &&
+            wasBaseRefRecentlyVerified(project.workspaceRoot, startRef, nowMs);
           const recordedBaseResolves =
             !projectIsRepository ||
             fetchedBase ||
             startRef.startsWith(":") ||
-            wasBaseRefRecentlyVerified(project.workspaceRoot, startRef, nowMs) ||
+            usedCachedBaseVerification ||
             (yield* git
               .hasCommit({
                 cwd: project.workspaceRoot,
@@ -1371,14 +1382,7 @@ const make = Effect.gen(function* () {
               })
               .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId))));
           if (!recordedBaseResolves) {
-            const remoteName =
-              remote?.remoteName ??
-              (yield* git
-                .resolvePrimaryRemoteName(project.workspaceRoot)
-                .pipe(Effect.orElseSucceed(() => null)));
-            const fallback = yield* worktreeFallbackBase(project.workspaceRoot, remoteName).pipe(
-              Effect.orElseSucceed(() => null),
-            );
+            const fallback = yield* resolveFallbackBase;
             if (fallback !== null) {
               startRef = fallback.startRef;
               baseRefName = fallback.baseRefName;
@@ -1423,42 +1427,75 @@ const make = Effect.gen(function* () {
             });
             if (claimedStandby !== null) {
               claimedStandbyWorktree = true;
-              freshCleanWorktreeHeadSha = claimedStandby.headSha;
-              freshCleanWorktreeRealPath = claimedStandby.worktree.realPath;
             }
           }
         }
+        const failBaseRef = (cause: unknown) =>
+          Effect.fail(
+            new ThreadLaunchBaseRefError({
+              projectId: project.id,
+              projectTitle: project.title,
+              workspaceRoot: project.workspaceRoot,
+              baseRef: requestedBaseRef,
+              cause,
+            }),
+          );
+        const runCreateWorktree = (refName: string, resolvedBaseRefName: string) =>
+          git
+            .createWorktree(
+              {
+                cwd: project.workspaceRoot,
+                refName,
+                newRefName: branch!,
+                baseRefName: resolvedBaseRefName,
+                path: null,
+              },
+              { progress },
+            )
+            .pipe(Effect.map((created) => created.worktree));
         const worktree =
           claimedStandby !== null
             ? claimedStandby.worktree
             : taskPlan === null
-              ? (yield* git
-                  .createWorktree(
-                    {
-                      cwd: project.workspaceRoot,
-                      refName: startRef,
-                      newRefName: branch!,
-                      baseRefName,
-                      path: null,
-                    },
-                    { progress },
-                  )
-                  .pipe(
-                    Effect.catchIf(
-                      (error) => error.reason === "ref_not_found",
-                      (cause) =>
-                        Effect.fail(
-                          new ThreadLaunchBaseRefError({
-                            projectId: project.id,
-                            projectTitle: project.title,
-                            workspaceRoot: project.workspaceRoot,
-                            baseRef: requestedBaseRef,
-                            cause,
-                          }),
-                        ),
-                    ),
-                    Effect.mapError(mapError(input, "provision-worktree", threadId)),
-                  )).worktree
+              ? yield* runCreateWorktree(startRef, baseRefName).pipe(
+                  Effect.catchIf(
+                    (error) => error.reason === "ref_not_found",
+                    (cause) =>
+                      Effect.gen(function* () {
+                        verifiedBaseRefs.delete(
+                          verifiedBaseRefKey(project.workspaceRoot, startRef),
+                        );
+                        if (!usedCachedBaseVerification) {
+                          return yield* failBaseRef(cause);
+                        }
+                        const remoteName =
+                          remote?.remoteName ??
+                          (yield* git
+                            .resolvePrimaryRemoteName(project.workspaceRoot)
+                            .pipe(Effect.orElseSucceed(() => null)));
+                        const fallback = yield* worktreeFallbackBase(
+                          project.workspaceRoot,
+                          remoteName,
+                        ).pipe(Effect.orElseSucceed(() => null));
+                        if (fallback === null || fallback.startRef === startRef) {
+                          return yield* failBaseRef(cause);
+                        }
+                        startRef = fallback.startRef;
+                        baseRefName = fallback.baseRefName;
+                        yield* setupTracker.update(threadId, (snapshot) => ({
+                          ...snapshot,
+                          baseRef: fallback.baseRefName,
+                        }));
+                        return yield* runCreateWorktree(
+                          fallback.startRef,
+                          fallback.baseRefName,
+                        ).pipe(
+                          Effect.catchIf((error) => error.reason === "ref_not_found", failBaseRef),
+                        );
+                      }),
+                  ),
+                  Effect.mapError(mapError(input, "provision-worktree", threadId)),
+                )
               : yield* taskFolders
                   .create({
                     plan: taskPlan,
@@ -1714,18 +1751,6 @@ const make = Effect.gen(function* () {
         }
       } else {
         yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
-        if (freshCleanWorktreeHeadSha !== null && worktreePath !== null) {
-          CheckpointService.markFreshCleanWorktree(worktreePath, freshCleanWorktreeHeadSha, {
-            singleRepo: true,
-          });
-          if (freshCleanWorktreeRealPath !== null && freshCleanWorktreeRealPath !== worktreePath) {
-            CheckpointService.markFreshCleanWorktree(
-              freshCleanWorktreeRealPath,
-              freshCleanWorktreeHeadSha,
-              { singleRepo: true },
-            );
-          }
-        }
       }
       // Wait for non-standby branch renames before releasing the agent so `git branch -m` never
       // races Turn 1 git commands; standby claims defer naming until Turn 1 settles.
@@ -1987,13 +2012,10 @@ const make = Effect.gen(function* () {
       if (input.knownPreparingAfterSequence !== undefined) {
         afterSequence = input.knownPreparingAfterSequence;
       } else {
-        const [currentSequence, projection] = yield* Effect.all(
-          [
-            threads.getThreadEventSequence(threadId),
-            threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] }),
-          ],
-          { concurrency: "unbounded" },
-        );
+        const currentSequence = yield* threads.getThreadEventSequence(threadId);
+        const projection = yield* threads.getThreadRecords(threadId, ["runs"], {
+          runIds: [runId],
+        });
         if (projection.runs.find((run) => run.id === runId)?.status !== "preparing") return;
         afterSequence = currentSequence;
       }
@@ -2231,17 +2253,21 @@ const make = Effect.gen(function* () {
               ...(flattenBranchOnConflict === undefined ? {} : { flattenBranchOnConflict }),
             });
             if (claimedStandby !== null) {
-              CheckpointService.markFreshCleanWorktree(
-                claimedStandby.worktree.path,
-                claimedStandby.headSha,
-                { singleRepo: true },
-              );
-              if (claimedStandby.worktree.realPath !== claimedStandby.worktree.path) {
+              // Only record the HEAD-only clean baseline hint when Run 1 starts immediately in the
+              // same transaction AND the standby worktree was verified clean after worktree add.
+              if (initialMessage !== undefined && claimedStandby.isClean) {
                 CheckpointService.markFreshCleanWorktree(
-                  claimedStandby.worktree.realPath,
+                  claimedStandby.worktree.path,
                   claimedStandby.headSha,
                   { singleRepo: true },
                 );
+                if (claimedStandby.worktree.realPath !== claimedStandby.worktree.path) {
+                  CheckpointService.markFreshCleanWorktree(
+                    claimedStandby.worktree.realPath,
+                    claimedStandby.headSha,
+                    { singleRepo: true },
+                  );
+                }
               }
               preclaimedStandby = {
                 claimed: claimedStandby,

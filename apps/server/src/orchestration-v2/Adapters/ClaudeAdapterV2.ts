@@ -6676,6 +6676,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   interface StandbyPrefetchEntry {
     readonly projectId: string;
     readonly cwd: string;
+    readonly resolvedCwd: string;
     readonly aliasCwds: Set<string>;
     readonly bypassAvailability: ClaudeBypassAvailability | undefined;
     readonly launchArgSettings: ClaudeSdkSettings | undefined;
@@ -6689,8 +6690,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     readonly expiresAtMs: number;
   }
   let standbyPrefetch: StandbyPrefetchEntry | null = null;
-  const normalizePrefetchCwd = (cwd: string): string =>
-    cwd.length > 1 ? cwd.replace(/[/\\]+$/, "") : cwd;
+  const normalizePrefetchCwd = (cwd: string): string => {
+    if (hostPlatform === "win32") {
+      if (/^[a-zA-Z]:[/\\]+$/.test(cwd)) return `${cwd.slice(0, 2)}\\`;
+      return cwd.length > 1 ? cwd.replace(/[/\\]+$/, "") : cwd;
+    }
+    return cwd.length > 1 ? cwd.replace(/\/+$/, "") : cwd;
+  };
   const statPrefetchSignature = (filePath: string) =>
     fileSystem.stat(filePath).pipe(
       Effect.map((info) => {
@@ -6698,7 +6704,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           onNone: () => "",
           onSome: (date) => String(date.getTime()),
         });
-        return `${mtimeMs}:${String(info.size)}`;
+        const ino = Option.match(info.ino, {
+          onNone: () => "",
+          onSome: (value) => String(value),
+        });
+        return `${ino}:${mtimeMs}:${String(info.size)}`;
       }),
       Effect.orElseSucceed(() => "missing"),
     );
@@ -6708,17 +6718,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   ) {
     const candidates = new Set<string>(yield* settingsFilesByPrecedence(cwd));
     if (adapterOptions.settings !== undefined) {
+      const homeDirectory = yield* HostProcess.HomeDirectory;
       const flags = parseCliArgs(
         adapterOptions.settings.launchArgs,
         claudeLaunchArgParseOptions,
       ).flags;
       const promptFile = flags["append-system-prompt-file"];
       if (typeof promptFile === "string" && promptFile.length > 0) {
-        candidates.add(path.resolve(cwd, promptFile));
+        candidates.add(path.resolve(cwd, expandHomePath(promptFile, homeDirectory)));
       }
       const settingsArg = flags.settings?.trim();
       if (settingsArg && !settingsArg.startsWith("{")) {
-        candidates.add(path.resolve(cwd, settingsArg));
+        candidates.add(path.resolve(cwd, expandHomePath(settingsArg, homeDirectory)));
       }
     }
     if (program !== undefined && program.length > 0) {
@@ -7012,6 +7023,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         });
         const needsBypassCheck =
           permissionModeForClaudeRuntimePolicy(standbyRuntimePolicy) === "bypassPermissions";
+        // Snapshot watched settings/prompt files BEFORE reading them so edits/deletions
+        // during standby boot never get recorded as the baseline signature for stale contents.
+        const preReadWatchedFiles = yield* collectStandbyPrefetchWatchedFiles(
+          warmInput.cwd,
+          undefined,
+        );
         const [
           launchArgSettingsResult,
           appendSystemPromptResult,
@@ -7129,15 +7146,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         });
         const openRuntime = prewarmReadProgram.pipe(
           Effect.flatMap((program) =>
-            queryRunner
-              .open({
+            Effect.gen(function* () {
+              const programSignature =
+                program !== undefined && program.length > 0
+                  ? yield* statPrefetchSignature(program)
+                  : undefined;
+              const querySession = yield* queryRunner.open({
                 threadId: warmInput.provisionalThreadId,
                 providerSessionId: ProviderSessionId.make(
                   warmInput.provisionalMcpConfig.providerSessionId,
                 ),
                 options: queryOptions,
-              })
-              .pipe(Effect.map((querySession) => ({ program, querySession }))),
+              });
+              return { program, programSignature, querySession };
+            }),
           ),
         );
         const opened = yield* (
@@ -7167,13 +7189,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           toolSearchOverride,
           launchArgSettingsJson: serializeLaunchArgSettingsKey(launchArgSettings),
         };
-        const watchedFiles = yield* collectStandbyPrefetchWatchedFiles(
-          warmInput.cwd,
-          opened.program,
-        );
+        const watchedFiles: ReadonlyArray<readonly [path: string, signature: string]> =
+          opened.program !== undefined &&
+          opened.program.length > 0 &&
+          opened.programSignature !== undefined
+            ? [...preReadWatchedFiles, [opened.program, opened.programSignature] as const]
+            : preReadWatchedFiles;
         standbyPrefetch = {
           projectId: warmInput.projectId,
           cwd: normalizePrefetchCwd(warmInput.cwd),
+          resolvedCwd: warmInput.cwd,
           aliasCwds: new Set(),
           bypassAvailability: Option.getOrUndefined(bypassAvailability),
           launchArgSettings,
@@ -15352,13 +15377,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.nativeThreadId === nativeThreadId &&
             existing.queryPolicyKey === queryPolicyKey &&
             !existing.stopping;
-          const standbyPrefetchHit =
-            !reuseLaunchSettings && existing === null
-              ? yield* resolveValidStandbyPrefetch(
-                  turnInput.runtimePolicy.cwd,
-                  turnInput.appThread.projectId,
-                )
-              : null;
+          const eligibleForStandbyPrefetch =
+            !reuseLaunchSettings &&
+            existing === null &&
+            !turnInput.resume &&
+            !isDelegatedAppThread(turnInput.appThread) &&
+            turnInput.appThread.lineage.relationshipToParent !== "subagent" &&
+            turnInput.runtimePolicy.workspace === undefined &&
+            turnInput.runtimePolicy.interactionMode === "default" &&
+            !(turnInput.nativeThreadHasTurns ?? turnInput.providerTurnOrdinal > 1) &&
+            !(yield* Ref.get(openedNativeThreads)).has(nativeThreadId) &&
+            resumeSessionAt === undefined;
+          const standbyPrefetchHit = eligibleForStandbyPrefetch
+            ? yield* resolveValidStandbyPrefetch(
+                turnInput.runtimePolicy.cwd,
+                turnInput.appThread.projectId,
+              )
+            : null;
           const readLaunchSettings = readClaudeLaunchArgSettings({
             settings: adapterOptions.settings,
             cwd: turnInput.runtimePolicy.cwd,
@@ -15484,7 +15519,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? [
                   standbyPrefetchHit.appendSystemPromptFileText,
                   standbyPrefetchHit.rawSettingsFiles,
-                  standbyPrefetchHit.cwd,
+                  standbyPrefetchHit.resolvedCwd,
                   standbyPrefetchHit.program,
                   yield* readTurnLinkedEnvironments,
                 ]
@@ -15751,6 +15786,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ).pipe(Effect.ignore);
                 candidate = null;
               } else {
+                PortScanner.aliasAgentThread(candidate.provisionalThreadId, turnInput.threadId);
                 candidate.callbacks.current = {
                   canUseTool,
                   onUserDialog,

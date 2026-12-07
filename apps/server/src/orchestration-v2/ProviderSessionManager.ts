@@ -1709,12 +1709,16 @@ export const layerWithOptions = (
         function* (input: {
           readonly providerSessionId: ProviderSessionId;
           readonly onlyIfIdleGeneration?: number;
+          readonly onlyIfRuntime?: ProviderAdapter.ProviderAdapterV2SessionRuntime;
           readonly keepIfBusyOtherThan?: OwnBusyTurns;
           readonly keepIf?: Effect.Effect<boolean>;
         }): Effect.fn.Return<readonly [Option.Option<LiveSessionEntry>, DateTime.Utc]> {
           const key = sessionKey(input.providerSessionId);
           const candidate = (yield* Ref.get(sessions)).get(key);
-          if (candidate === undefined) {
+          if (
+            candidate === undefined ||
+            (input.onlyIfRuntime !== undefined && candidate.runtime !== input.onlyIfRuntime)
+          ) {
             return [Option.none<LiveSessionEntry>(), yield* DateTime.now] as const;
           }
           const remove = (keepRequested: boolean) =>
@@ -1810,6 +1814,7 @@ export const layerWithOptions = (
         readonly detachedThreadId?: ThreadId;
         readonly cancelIdleFiber?: boolean;
         readonly onlyIfIdleGeneration?: number;
+        readonly onlyIfRuntime?: ProviderAdapter.ProviderAdapterV2SessionRuntime;
         readonly keepIfBusyOtherThan?: OwnBusyTurns;
         readonly keepIf?: Effect.Effect<boolean>;
         readonly gracefulSubscribers?: boolean;
@@ -2083,6 +2088,7 @@ export const layerWithOptions = (
             reason: "idle_timeout",
             cancelIdleFiber: false,
             onlyIfIdleGeneration: input.generation,
+            onlyIfRuntime: probedRuntime,
             keepIf: hasUnfinishedRecords,
           }).pipe(
             Effect.catchCause((cause) =>
@@ -2136,6 +2142,7 @@ export const layerWithOptions = (
                 );
           const hasPendingWork =
             hasPendingRuntimeWork ||
+            (yield* hasListeningAgentServerFor(entry.attachedThreadIds)) ||
             Option.isSome(
               yield* Effect.findFirst(entry.idleThreadUnloads.values(), ({ threadId }) =>
                 delegatedChildArchive(threadId).pipe(
@@ -2200,6 +2207,7 @@ export const layerWithOptions = (
             reason: "idle_timeout",
             cancelIdleFiber: true,
             onlyIfIdleGeneration: targetGeneration,
+            onlyIfRuntime: probedRuntime,
             keepIf: hasUnfinishedRecords,
           }).pipe(
             Effect.catchCause((cause) =>
@@ -3034,7 +3042,7 @@ export const layerWithOptions = (
                         runtime: entry.runtime,
                         threadId: input.threadId,
                       }).pipe(
-                        Effect.andThen(
+                        Effect.ensuring(
                           Effect.gen(function* () {
                             if (detachedCredentialId === undefined) return;
                             const current = yield* Ref.get(sessions);

@@ -521,13 +521,20 @@ export const make = Effect.gen(function* () {
     // Check for legacy records before querying Electron safeStorage so fresh or local-only
     // launches never block the main process on Linux keyring/D-Bus probing.
     const records = yield* savedEnvironments.getRegistry.pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopConnectionCatalogStoreMigrationError({
-            operation: "read-legacy-registry",
-            catalogPath,
-            cause,
-          }),
+      Effect.catch((cause) =>
+        encryptionAvailable.pipe(
+          Effect.flatMap((available) =>
+            available
+              ? Effect.fail(
+                  new DesktopConnectionCatalogStoreMigrationError({
+                    operation: "read-legacy-registry",
+                    catalogPath,
+                    cause,
+                  }),
+                )
+              : Effect.succeed<readonly PersistedSavedEnvironmentRecord[]>([]),
+          ),
+        ),
       ),
     );
     if (records.length === 0) {

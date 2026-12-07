@@ -301,6 +301,7 @@ export const make = Effect.gen(function* () {
   const readFailures = new Map<string, number>();
   /** The last sweep's groups, whose pull requests get host change feeds. */
   let currentGroups: ReadonlyArray<WatchGroup> = [];
+  let lastSweepDiscovered = false;
   // A pass reads watches and records new ones, so passes must not overlap.
   const passes = Semaphore.makeUnsafe(1);
   const lastReads = new Map<string, LastRead>();
@@ -784,6 +785,9 @@ export const make = Effect.gen(function* () {
   // The sweep and change reads each name their own span.
   const pass = Effect.fnUntraced(function* (changed: string | undefined) {
     held = [];
+    if (changed === undefined) {
+      lastSweepDiscovered = false;
+    }
     const threads = yield* projections.getThreadsWithPullRequests();
     const targets = threads.flatMap((thread) =>
       visibleThreadPullRequests(thread.pullRequests ?? []).flatMap((link) =>
@@ -823,6 +827,7 @@ export const make = Effect.gen(function* () {
     }));
     if (changed === undefined) {
       currentGroups = groups;
+      lastSweepDiscovered = true;
       for (const cache of [readFailures, lastReads, threadTails]) {
         for (const key of cache.keys()) if (!byPullRequest.has(key)) cache.delete(key);
       }
@@ -998,6 +1003,7 @@ export const make = Effect.gen(function* () {
         if (event.type !== "thread.pull-request-synced") return Effect.void;
         const visible = visibleThreadPullRequests(event.payload.pullRequests ?? []);
         if (visible.some((link) => link.watch !== undefined)) {
+          lastSweepDiscovered = false;
           Queue.offerUnsafe(watchSweepWake, undefined);
         }
         const unread = visible.flatMap((link) =>
@@ -1013,7 +1019,7 @@ export const make = Effect.gen(function* () {
         while (true) {
           yield* sweep;
           yield* follow;
-          if (currentGroups.length === 0) {
+          if (lastSweepDiscovered && currentGroups.length === 0) {
             // Park at 0 wakeups/s and 0 SQLite reads when no pull request watches are active.
             yield* Queue.take(watchSweepWake);
             continue;

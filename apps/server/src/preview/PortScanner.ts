@@ -32,6 +32,24 @@ import * as WindowsTcpListeners from "../process/windowsTcpListeners.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { withoutParentSpan } from "../serverActivation.ts";
 
+const MAX_AGENT_THREAD_ALIASES = 256;
+const agentThreadAliases = new Map<ThreadId, ThreadId>();
+
+/**
+ * Re-attributes listening servers spawned by a promoted standby Claude session from its
+ * provisional thread ID to the real thread ID that claimed it.
+ */
+export function aliasAgentThread(provisionalThreadId: ThreadId, realThreadId: ThreadId): void {
+  if (provisionalThreadId === realThreadId) return;
+  agentThreadAliases.delete(provisionalThreadId);
+  agentThreadAliases.set(provisionalThreadId, realThreadId);
+  while (agentThreadAliases.size > MAX_AGENT_THREAD_ALIASES) {
+    const oldest = agentThreadAliases.keys().next().value;
+    if (oldest === undefined) break;
+    agentThreadAliases.delete(oldest);
+  }
+}
+
 export class PortDiscovery extends Context.Service<
   PortDiscovery,
   {
@@ -675,7 +693,8 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     const owners = new Map(terminalOwners);
     for (const [pid, listener] of threads) {
       if (listener !== null && !listener.isAgentCli) {
-        owners.set(pid, { terminal: null, agent: { threadId: listener.threadId } });
+        const resolvedThreadId = agentThreadAliases.get(listener.threadId) ?? listener.threadId;
+        owners.set(pid, { terminal: null, agent: { threadId: resolvedThreadId } });
       }
     }
     return owners;

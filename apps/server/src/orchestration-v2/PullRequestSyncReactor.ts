@@ -549,14 +549,19 @@ export const make = Effect.gen(function* () {
     <E>(cause: Cause.Cause<E>): Effect.Effect<void, E> =>
       Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.logWarning(message, fields);
 
-  // Tracks whether the most recent full sweep found any linked PRs so idle workspaces park at 0 wakeups/s.
-  let hasTrackedPullRequests = false;
+  // Tracks whether the most recent successful full sweep confirmed any linked PRs
+  // so idle workspaces park at 0 wakeups/s without parking after a failed read.
+  let hasTrackedPullRequests: boolean | undefined = undefined;
   const periodicSweepWake = yield* Queue.sliding<void>(1);
   const wakePeriodicSweep = () => {
+    hasTrackedPullRequests = undefined;
     Queue.offerUnsafe(periodicSweepWake, undefined);
   };
 
   const sweep = Effect.fn("PullRequestSyncReactor.sweep")(function* (scope: "all" | "requested") {
+    if (scope === "all") {
+      hasTrackedPullRequests = undefined;
+    }
     const threads = yield* projections.getThreadsWithPullRequests();
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
@@ -1042,7 +1047,7 @@ export const make = Effect.gen(function* () {
         while (true) {
           yield* worker.enqueue("all");
           yield* worker.drain;
-          if (!hasTrackedPullRequests) {
+          if (hasTrackedPullRequests === false) {
             yield* Queue.take(periodicSweepWake);
             continue;
           }

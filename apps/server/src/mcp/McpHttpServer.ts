@@ -45,7 +45,6 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as StandbyWorktreePool from "../vcs/StandbyWorktreePool.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import * as IssueService from "../issue/IssueService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -332,7 +331,6 @@ const FORGE_LOOKUP_WAIT = Duration.seconds(1);
 
 interface McpListVisibilityFlags {
   readonly reviewGuides: boolean;
-  readonly issueTracker: boolean | undefined;
 }
 
 class McpListVisibilityContext extends Context.Service<
@@ -360,7 +358,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     })),
   );
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
-  const issues = yield* Effect.serviceOption(IssueService.IssueService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   // Auth runs once per request, so a response that streams on ends when the outside client's
@@ -398,23 +395,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         ? Effect.undefined
         : pullRequests.value.servesProject(projectId).pipe(Effect.orElseSucceed(() => undefined)),
   });
-  const issueTrackerOfProject = yield* Cache.make({
-    capacity: 256,
-    timeToLive: Duration.minutes(1),
-    lookup: (projectId: ProjectId): Effect.Effect<boolean | undefined> =>
-      Option.isNone(issues)
-        ? Effect.undefined
-        : issues.value.projectScope(projectId).pipe(
-            Effect.as(true as boolean | undefined),
-            Effect.catchTags({
-              IssueUnavailableError: (error): Effect.Effect<boolean | undefined> =>
-                error.reason === "tracker-unsupported" ? Effect.succeed(false) : Effect.undefined,
-            }),
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.undefined,
-            ),
-          ),
-  });
   const lookupProjectForge = (projectId: ProjectId): Effect.Effect<boolean | undefined> =>
     Option.isNone(pullRequests)
       ? Effect.undefined
@@ -424,23 +404,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
           Effect.timeoutOption(FORGE_LOOKUP_WAIT),
           Effect.map(Option.getOrUndefined),
         );
-  const lookupProjectIssueTracker = (projectId: ProjectId): Effect.Effect<boolean | undefined> =>
-    Option.isNone(issues)
-      ? Effect.undefined
-      : Cache.get(issueTrackerOfProject, projectId).pipe(
-          Effect.forkIn(lookupScope),
-          Effect.flatMap(Fiber.join),
-          Effect.timeoutOption(FORGE_LOOKUP_WAIT),
-          Effect.map(Option.getOrUndefined),
-        );
   const warmProject = (projectId: ProjectId) => {
     if (Option.isSome(pullRequests)) {
       runFork(Cache.get(forgeOfProject, projectId).pipe(Effect.ignore, Effect.forkIn(lookupScope)));
-    }
-    if (Option.isSome(issues)) {
-      runFork(
-        Cache.get(issueTrackerOfProject, projectId).pipe(Effect.ignore, Effect.forkIn(lookupScope)),
-      );
     }
   };
   yield* Effect.acquireRelease(
@@ -491,7 +457,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     // A hung forge CLI must not hold the request past the client's connect timeout, and an
     // abandoned wait must not interrupt the lookup, or every retry starts it over.
     const projectId =
-      limited.thread === undefined || (Option.isNone(pullRequests) && Option.isNone(issues))
+      limited.thread === undefined || Option.isNone(pullRequests)
         ? undefined
         : (McpSessionRegistry.projectIdForActiveMcpProviderSession(
             limited.thread.providerSessionId,
@@ -502,12 +468,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
                 Effect.orElseSucceed(() => undefined),
               )
             : undefined));
-    const [forge, issueTracker] =
-      projectId === undefined
-        ? ([undefined, undefined] as const)
-        : yield* Effect.all([lookupProjectForge(projectId), lookupProjectIssueTracker(projectId)], {
-            concurrency: "unbounded",
-          });
+    const forge = projectId === undefined ? undefined : yield* lookupProjectForge(projectId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       scope: {
@@ -521,7 +482,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       },
       visibility: {
         reviewGuides,
-        issueTracker,
       },
     };
   });
@@ -1643,10 +1603,7 @@ const isToolListedForScope = (
     return scope === undefined || scope.capabilities.has("pull-requests");
   }
   if (required === "issues") {
-    return (
-      scope === undefined ||
-      (scope.capabilities.has("issues") && visibility?.issueTracker !== false)
-    );
+    return scope === undefined || scope.capabilities.has("issues");
   }
   return true;
 };

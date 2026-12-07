@@ -57,6 +57,7 @@ export interface StandbyWorktreeEntry {
   readonly precreatedBaseRef: string | null;
   readonly headPath: string | null;
   readonly hasPrimaryRemote: boolean;
+  readonly isClean: boolean;
   readonly createdAtMs: number;
 }
 
@@ -77,6 +78,7 @@ export interface ClaimedStandbyWorktree {
     readonly refName: string;
   };
   readonly headSha: string;
+  readonly isClean: boolean;
 }
 
 export interface DraftWarmHintInput {
@@ -797,15 +799,34 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
         { concurrency: "unbounded" },
       );
       const headPath = gitDirs !== null ? path.join(gitDirs.gitDir, "HEAD") : null;
-      const [hasPrimaryRemote, precreatedBase] = yield* Effect.all(
+      const [hasPrimaryRemote, precreatedBase, cleanStatusResult] = yield* Effect.all(
         [
           gitDirs !== null ? hasPrimaryRemoteFast(gitDirs.commonDir) : Effect.succeed(false),
           precreatedBranch !== null && !disposed
             ? resolveBranchBase(repoRoot, "HEAD").pipe(Effect.orElseSucceed(() => null))
             : Effect.succeed(null),
+          !disposed
+            ? executeBackgroundGit(
+                "StandbyWorktreePool.verifyClean",
+                standbyPath,
+                [
+                  "-c",
+                  "core.fsmonitor=false",
+                  "status",
+                  "--porcelain=v2",
+                  "--untracked-files=normal",
+                  "--ignore-submodules=none",
+                ],
+                { allowNonZeroExit: true, timeoutMs: 5_000 },
+              ).pipe(Effect.orElseSucceed(() => null))
+            : Effect.succeed(null),
         ],
         { concurrency: "unbounded" },
       );
+      const isClean =
+        cleanStatusResult !== null &&
+        cleanStatusResult.exitCode === 0 &&
+        cleanStatusResult.stdout.length === 0;
       let precreatedBaseWritten = false;
       if (precreatedBranch !== null && precreatedBase !== null && !disposed) {
         const wroteBase = yield* writeConfigValue({
@@ -840,6 +861,7 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
         precreatedBaseRef: precreatedBaseWritten ? (precreatedBase?.baseRef ?? null) : null,
         headPath,
         hasPrimaryRemote,
+        isClean,
         createdAtMs: yield* Clock.currentTimeMillis,
       };
       // Enforce strictly at most 1 standby worktree per active repository.
@@ -1280,6 +1302,7 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
             refName: effectiveBranch,
           },
           headSha: targetSha,
+          isClean: reusedPrecreatedBranch ? claimedEntry.isClean : false,
         };
       }).pipe(
         Effect.onExit((exit) =>

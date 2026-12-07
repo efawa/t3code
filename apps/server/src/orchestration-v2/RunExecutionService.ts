@@ -762,16 +762,12 @@ export const layer: Layer.Layer<
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
         readonly refreshAfterTurn: Effect.Effect<void>;
-        readonly awaitBaseline?: Effect.Effect<void>;
         readonly writeIfRunCurrent?: {
           readonly activeAttemptId: RunAttemptId;
           readonly expectedStatus: OrchestrationV2Run["status"];
           readonly unlessInterruptRequested?: boolean;
         };
       }) {
-        if (input.awaitBaseline !== undefined) {
-          yield* input.awaitBaseline;
-        }
         const completedAt = input.completedAt ?? (yield* DateTime.now);
         const finalizedAttempt: OrchestrationV2RunAttempt = {
           ...input.attempt,
@@ -1172,7 +1168,6 @@ export const layer: Layer.Layer<
           failure,
           threadDisposition: "reusable",
         });
-        let awaitPendingBaseline: Effect.Effect<void> = Effect.void;
         const responseStreamingMode = yield* Effect.gen(function* () {
           const responseStreamingMode = yield* serverSettings.getSettings.pipe(
             Effect.map(
@@ -1188,10 +1183,11 @@ export const layer: Layer.Layer<
             typeof input.checkpointScope.cwd === "string" &&
             CheckpointService.isFreshCleanWorktree(input.checkpointScope.cwd);
           if (deferCleanWorktreeBaseline) {
-            const baselineFiber = yield* (input.baseline ?? captureRunBaseline(input)).pipe(
+            // CheckpointService tracks in-flight baselines so checkpoint.capture waits for them
+            // without delaying terminal run completion or completedAt timestamps.
+            yield* (input.baseline ?? captureRunBaseline(input)).pipe(
               Effect.forkIn(scope, { startImmediately: true }),
             );
-            awaitPendingBaseline = Fiber.await(baselineFiber).pipe(Effect.asVoid);
           } else {
             yield* input.baseline ?? captureRunBaseline(input);
           }
@@ -1218,7 +1214,6 @@ export const layer: Layer.Layer<
                 checkpointScope: input.checkpointScope,
                 providerThread: input.providerThread,
                 attempt: input.attempt,
-                awaitBaseline: awaitPendingBaseline,
                 terminal: makeFailedTerminalEvent(
                   makeProviderFailure({
                     cause: Cause.squash(cause),
@@ -1373,7 +1368,6 @@ export const layer: Layer.Layer<
                 checkpointScope: input.checkpointScope,
                 providerThread,
                 attempt: input.attempt,
-                awaitBaseline: awaitPendingBaseline,
                 ...(input.shouldFinalizeRun === undefined
                   ? {}
                   : {
@@ -2288,7 +2282,6 @@ export const layer: Layer.Layer<
                   checkpointScope: input.checkpointScope,
                   providerThread,
                   attempt: input.attempt,
-                  awaitBaseline: awaitPendingBaseline,
                   writeIfRunCurrent: {
                     activeAttemptId: input.attempt.id,
                     expectedStatus: "running",
@@ -2481,7 +2474,6 @@ export const layer: Layer.Layer<
                           checkpointScope: input.checkpointScope,
                           providerThread,
                           attempt: input.attempt,
-                          awaitBaseline: awaitPendingBaseline,
                           writeIfRunCurrent: {
                             activeAttemptId: input.attempt.id,
                             expectedStatus: "running",

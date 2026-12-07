@@ -1,5 +1,6 @@
 import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -704,10 +705,16 @@ const startup = Effect.gen(function* () {
           );
         })
       : Effect.void;
+  const rendererSurfaceReady = yield* Deferred.make<void>();
+  if (state.rendererSurfaceReady !== undefined) {
+    yield* Ref.set(state.rendererSurfaceReady, rendererSurfaceReady);
+  }
   [, backendStarted] = yield* Effect.all(
     [
       Effect.gen(function* () {
-        yield* prepareDesktopRendererSurface(userDataPath);
+        yield* prepareDesktopRendererSurface(userDataPath).pipe(
+          Effect.ensuring(Deferred.succeed(rendererSurfaceReady, undefined)),
+        );
         if (canCreateMainWindowEarly && !(yield* Ref.get(state.quitting))) {
           const mainWindow = yield* desktopWindow.ensureMain;
           earlyMainWindow = Option.some(mainWindow);

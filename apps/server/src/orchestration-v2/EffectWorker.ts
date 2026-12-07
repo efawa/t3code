@@ -1139,22 +1139,30 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
             continue;
           }
 
-          const nextClaimableAt = yield* worker
-            .nextClaimableAt(claimLimits)
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning(
-                  "Failed to read the next orchestration effect deadline",
-                  cause,
-                ).pipe(Effect.as(Option.none<DateTime.Utc>())),
+          const nextClaimableAt = yield* worker.nextClaimableAt(claimLimits).pipe(
+            Effect.map((value) => ({ _tag: "ok" as const, value })),
+            Effect.catchCause((cause) =>
+              Effect.logWarning(
+                "Failed to read the next orchestration effect deadline",
+                cause,
+              ).pipe(Effect.as({ _tag: "failed" as const })),
+            ),
+          );
+          if (nextClaimableAt._tag === "failed") {
+            yield* Effect.raceFirst(
+              worker.awaitWork.pipe(Effect.as("notified" as const)),
+              Effect.sleep(Duration.millis(Math.min(1_000, livenessPollIntervalMs))).pipe(
+                Effect.as("retry" as const),
               ),
             );
-          if (Option.isNone(nextClaimableAt) && !ownsIdleLivenessPoll) {
+            continue;
+          }
+          if (Option.isNone(nextClaimableAt.value) && !ownsIdleLivenessPoll) {
             yield* worker.awaitWork;
             continue;
           }
           const now = DateTime.toEpochMillis(yield* DateTime.now);
-          const sleepMs = Option.match(nextClaimableAt, {
+          const sleepMs = Option.match(nextClaimableAt.value, {
             onNone: () => livenessPollIntervalMs,
             onSome: (availableAt) => {
               const untilAvailable = DateTime.toEpochMillis(availableAt) - now;

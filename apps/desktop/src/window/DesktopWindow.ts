@@ -1,5 +1,6 @@
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -459,6 +460,7 @@ type MainWindowRevealState =
   | { readonly _tag: "Closed" };
 
 type MainWindowRevealEvent =
+  | { readonly _tag: "NavigationStarted" }
   | { readonly _tag: "WindowPainted" }
   | { readonly _tag: "DocumentLoaded" }
   | { readonly _tag: "RendererUiReady" }
@@ -489,6 +491,18 @@ function transitionMainWindowReveal(
       return { state: { _tag: "Revealed", reason: "load-failure" }, action: "reveal" };
     case "RenderProcessGone":
       return { state: { _tag: "Revealed", reason: "render-process-gone" }, action: "reveal" };
+    case "NavigationStarted": {
+      if (state.fallbackArmed) {
+        return { state, action: "none" };
+      }
+      return {
+        state: {
+          ...state,
+          fallbackArmed: true,
+        },
+        action: "arm-fallback",
+      };
+    }
     case "WindowPainted":
     case "DocumentLoaded":
     case "RendererUiReady": {
@@ -1059,6 +1073,7 @@ export const make = Effect.gen(function* () {
     // Desktop IPC only answers the main window, so register it and begin loading immediately
     // before non-boot bounds, zoom, context-menu, and spellchecker wiring.
     yield* electronWindow.setMain(window);
+    yield* dispatchRevealEvent({ _tag: "NavigationStarted" });
     loadApplication();
 
     yield* rendererHistory.register(window.webContents, { surface: "main" });
@@ -1211,6 +1226,8 @@ export const make = Effect.gen(function* () {
 
     yield* previewManager.setMainWindow(window);
     if (yield* Ref.get(desktopState.quitting)) {
+      yield* clearRevealFallback;
+      pendingMainReveals.delete(window);
       if (remoteRequestHeaderOwner === window) {
         remoteRequestHeaderOwner = null;
         detachRemoteRequestHeaders();
@@ -1495,7 +1512,17 @@ export const make = Effect.gen(function* () {
     return Option.some(window);
   });
 
+  const awaitRendererSurfaceReady = Effect.gen(function* () {
+    if (desktopState.rendererSurfaceReady === undefined) return;
+    const ready = yield* Ref.get(desktopState.rendererSurfaceReady);
+    if (ready !== null) {
+      yield* Deferred.await(ready);
+    }
+  });
+
   const createMain = Effect.gen(function* () {
+    yield* awaitRendererSurfaceReady;
+    if (yield* Ref.get(desktopState.quitting)) return Option.none<Electron.BrowserWindow>();
     const window = yield* createWindow();
     if (Option.isSome(window)) {
       mainClosedDuringStartup = false;
@@ -1505,13 +1532,18 @@ export const make = Effect.gen(function* () {
   }).pipe(Effect.withSpan("desktop.window.createMain"));
 
   const ensureMain = Effect.gen(function* () {
-    if (yield* Ref.get(desktopState.quitting)) return Option.none<Electron.BrowserWindow>();
-    const existingWindow = yield* electronWindow.main;
-    if (Option.isSome(existingWindow)) {
-      return existingWindow;
-    }
-    return yield* createMain;
-  }).pipe(mainWindowMutex.withPermits(1), Effect.withSpan("desktop.window.ensureMain"));
+    yield* awaitRendererSurfaceReady;
+    return yield* mainWindowMutex.withPermits(1)(
+      Effect.gen(function* () {
+        if (yield* Ref.get(desktopState.quitting)) return Option.none<Electron.BrowserWindow>();
+        const existingWindow = yield* electronWindow.main;
+        if (Option.isSome(existingWindow)) {
+          return existingWindow;
+        }
+        return yield* createMain;
+      }),
+    );
+  }).pipe(Effect.withSpan("desktop.window.ensureMain"));
 
   const requireWindow = (window: Option.Option<Electron.BrowserWindow>) =>
     Option.match(window, {

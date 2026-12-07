@@ -16,11 +16,13 @@ import type {
   Settings as ClaudeSdkSettings,
 } from "@anthropic-ai/claude-agent-sdk";
 import type * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 
 import * as McpSessionRegistry from "../../mcp/McpSessionRegistry.ts";
@@ -210,8 +212,14 @@ const registeredAdapters = new Map<ProviderInstanceId, RegisteredClaudeDraftPrew
 const lastSelectionByProject = new Map<ProjectId, RememberedProjectSelection>();
 const inFlightWarmCwds = new Map<number, ReadonlySet<string>>();
 
+let prewarmerIsWin32 = false;
+
 function normalizePathKey(cwd: string): string {
-  return cwd.length > 1 ? cwd.replace(/[/\\]+$/, "") : cwd;
+  if (prewarmerIsWin32) {
+    if (/^[a-zA-Z]:[/\\]+$/.test(cwd)) return `${cwd.slice(0, 2)}\\`;
+    return cwd.length > 1 ? cwd.replace(/[/\\]+$/, "") : cwd;
+  }
+  return cwd.length > 1 ? cwd.replace(/\/+$/, "") : cwd;
 }
 
 function normalizePathList(cwds: string | ReadonlyArray<string>): ReadonlySet<string> {
@@ -360,6 +368,10 @@ export const attachPrewarmerScope = Effect.fn("ClaudeDraftPrewarmer.attachPrewar
   function* () {
     const scope = yield* Scope.make("sequential");
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
+    const platform = yield* Effect.serviceOption(HostProcess.Platform);
+    if (Option.isSome(platform)) {
+      prewarmerIsWin32 = platform.value === "win32";
+    }
     prewarmerScope = scope;
     prewarmerRunFork = runFork;
     yield* Effect.addFinalizer(() =>
@@ -502,9 +514,10 @@ export const triggerWarm = (input: {
 
   runFork(
     Effect.gen(function* () {
-      const normalizedCwd = normalizePathKey(
-        yield* adapter.normalizeCwd(input.cwd).pipe(Effect.orElseSucceed(() => input.cwd)),
-      );
+      const resolvedCwd = yield* adapter
+        .normalizeCwd(input.cwd)
+        .pipe(Effect.orElseSucceed(() => input.cwd));
+      const normalizedCwd = normalizePathKey(resolvedCwd);
       inFlightWarmCwds.set(myGeneration, new Set([rawCwdKey, normalizedCwd]));
       if (myGeneration !== warmGeneration) return;
       const postNormalizeProtection = activePendingClaim();
@@ -627,7 +640,7 @@ export const triggerWarm = (input: {
           localOpened = yield* adapter
             .openStandbyQuery({
               projectId: input.projectId,
-              cwd: normalizedCwd,
+              cwd: resolvedCwd,
               nativeSessionId,
               provisionalThreadId,
               provisionalMcpConfig: issued.config,
