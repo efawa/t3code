@@ -616,19 +616,22 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
       const stillExists = yield* fileSystem
         .exists(path.join(existingReady.path, ".git"))
         .pipe(Effect.orElseSucceed(() => false));
-      if (stillExists && existingReady.worktreesDirectory === worktreesDirectory) {
-        return existingReady;
-      }
-      readyByRepo.delete(repoKey);
-      if (stillExists) {
-        runFork(
-          cleanupUnclaimedWorktree(
-            existingReady.repoRoot,
-            existingReady.path,
-            existingReady.realPath,
-            existingReady.precreatedBranch,
-          ).pipe(Effect.forkIn(scope)),
-        );
+      // Recheck map identity after yielding: a concurrent claim may now own this worktree.
+      if (readyByRepo.get(repoKey) === existingReady) {
+        if (stillExists && existingReady.worktreesDirectory === worktreesDirectory) {
+          return existingReady;
+        }
+        readyByRepo.delete(repoKey);
+        if (stillExists) {
+          runFork(
+            cleanupUnclaimedWorktree(
+              existingReady.repoRoot,
+              existingReady.path,
+              existingReady.realPath,
+              existingReady.precreatedBranch,
+            ).pipe(Effect.forkIn(scope)),
+          );
+        }
       }
     }
 
@@ -646,6 +649,11 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
     if (parentDir === null) return null;
 
     const deferred = yield* Deferred.make<StandbyWorktreeEntry | null>();
+    if (disposed) return null;
+    const racingWarming = warmingByRepo.get(repoKey);
+    if (racingWarming !== undefined) {
+      return yield* Deferred.await(racingWarming.deferred);
+    }
     const warming: WarmingStandby = {
       deferred,
       fiber: null,
@@ -654,6 +662,7 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
       standbyPath: null,
       precreatedBranch: null,
     };
+    warmingByRepo.set(repoKey, warming);
 
     const warmFiber = yield* Effect.gen(function* () {
       const headSha = yield* checkEligibleRepoHead(repoRoot);
@@ -808,10 +817,16 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
       ),
       Effect.ignore,
       Effect.forkIn(scope),
+      Effect.onError(() =>
+        Effect.sync(() => {
+          if (warmingByRepo.get(repoKey) === warming) {
+            warmingByRepo.delete(repoKey);
+          }
+        }).pipe(Effect.andThen(Deferred.succeed(deferred, null).pipe(Effect.ignore))),
+      ),
     );
 
     warming.fiber = warmFiber;
-    warmingByRepo.set(repoKey, warming);
     return yield* Deferred.await(deferred);
   });
 

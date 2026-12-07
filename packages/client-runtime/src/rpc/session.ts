@@ -436,11 +436,15 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const socketUrl = new URL(connection.socketUrl);
     socketUrl.searchParams.set(SOCKET_FRAME_PARTS_QUERY_PARAM, "1");
     socketUrl.searchParams.set(SOCKET_ACK_WINDOW_QUERY_PARAM, String(DEFAULT_SOCKET_ACK_WINDOW));
-    const isLoopback =
-      connection.target._tag !== "RelayConnectionTarget" && isLoopbackSocketUrl(socketUrl);
-    // Avoid 5s idle Ping/Pong wakeups on loopback desktop/local sockets; remote/relay keeps normal ping.
-    const sessionPingInterval =
-      options.pingInterval === undefined && isLoopback ? Duration.infinity : pingInterval;
+    // Only the local primary desktop/host loopback socket skips idle pings; SSH tunnels also bind
+    // 127.0.0.1 locally and must keep liveness detection across sleep/wake and network drops.
+    const isDirectPrimaryLoopback =
+      connection.target._tag === "PrimaryConnectionTarget" && isLoopbackSocketUrl(socketUrl);
+    const suppressIdlePing = options.pingInterval === undefined && isDirectPrimaryLoopback;
+    if (suppressIdlePing) {
+      socketUrl.searchParams.set("t3LocalDirect", "1");
+    }
+    const sessionPingInterval = suppressIdlePing ? Duration.infinity : pingInterval;
     const layerSocket = Layer.effect(
       Socket.Socket,
       Effect.gen(function* () {

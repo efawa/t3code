@@ -583,10 +583,6 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     ensureExposeGcFlag();
     const worker = new NodeWorkerThreads.Worker(workerSource, {
       eval: true,
-      resourceLimits: {
-        maxYoungGenerationSizeMb: options.role === "reader" ? 2 : 4,
-        maxOldGenerationSizeMb: options.role === "reader" ? 16 : 32,
-      },
       workerData: {
         filename: options.filename,
         readOnly,

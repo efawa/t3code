@@ -8,22 +8,6 @@ import {
 import type { ThreadRouteTarget } from "../threadRoutes";
 import { useThreadRouteTarget } from "./useThreadRouteTarget";
 
-const backgroundTargetByInstance = new WeakMap<object, ThreadRouteTarget | null>();
-
-function resolveBackgroundTarget(
-  slot: object,
-  modalOpen: boolean,
-  routeTarget: ThreadRouteTarget | null,
-): ThreadRouteTarget | null {
-  if (!modalOpen) {
-    backgroundTargetByInstance.set(slot, routeTarget);
-    return routeTarget;
-  }
-  return backgroundTargetByInstance.has(slot)
-    ? (backgroundTargetByInstance.get(slot) ?? null)
-    : getAppModalReturnThreadTarget();
-}
-
 /** Settings and Usage render over the thread that opened them; that thread stays the shown one. */
 export function useShownThreadRouteTarget() {
   const routeTarget = useThreadRouteTarget();
@@ -31,7 +15,12 @@ export function useShownThreadRouteTarget() {
   const modalOpen = useMatches({
     select: (matches) => matches.some((match) => isAppModalPage(match.pathname)),
   });
-  const [slot] = useState(() => ({}));
-  const shownTarget = resolveBackgroundTarget(slot, modalOpen, routeTarget);
+  const [backgroundTarget, setBackgroundTarget] = useState<ThreadRouteTarget | null>(() =>
+    modalOpen ? getAppModalReturnThreadTarget() : routeTarget,
+  );
+  if (!modalOpen && backgroundTarget !== routeTarget) {
+    setBackgroundTarget(routeTarget);
+  }
+  const shownTarget = modalOpen ? backgroundTarget : routeTarget;
   return { shownTarget, modalOpen };
 }

@@ -65,15 +65,6 @@ interface TimelineFollowVisit {
   readonly followEnd: boolean;
 }
 
-interface TimelineFollowInstanceCache {
-  visit: TimelineFollowVisit;
-  observedRun: TimelineRunObservation | null;
-  followSubscription: TimelineLiveFollowSubscription;
-  scrollToBottomSubscription: TimelineScrollToBottomSubscription;
-}
-
-const timelineFollowInstanceCache = new WeakMap<object, TimelineFollowInstanceCache>();
-
 /**
  * Scroll bookkeeping that belongs to one visit. Handlers fetch it for the
  * current visit, so a thread switch leaves the old one behind instead of
@@ -241,32 +232,29 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     setTimelineAnchor,
   } = input;
   const [followStore] = useState(createTimelineFollowStore);
-  const [instanceSlot] = useState(() => ({}));
-  let instanceCache = timelineFollowInstanceCache.get(instanceSlot);
-  if (instanceCache === undefined) {
+  const [visitState, setVisitState] = useState(() => {
     const initialVisit: TimelineFollowVisit = {
       threadKey: activeThreadKey,
       followEnd: readTimelinePosition(routeThreadKey)?.atEnd !== false,
     };
-    instanceCache = {
+    return {
       visit: initialVisit,
-      observedRun: null,
       ...createVisitSubscriptions(followStore, initialVisit),
     };
-    timelineFollowInstanceCache.set(instanceSlot, instanceCache);
-  } else if (instanceCache.visit.threadKey !== activeThreadKey) {
+  });
+  let currentVisitState = visitState;
+  if (visitState.visit.threadKey !== activeThreadKey) {
     const nextVisit: TimelineFollowVisit = {
       threadKey: activeThreadKey,
       followEnd: readTimelinePosition(routeThreadKey)?.atEnd !== false,
     };
-    instanceCache.visit = nextVisit;
-    const subscriptions = createVisitSubscriptions(followStore, nextVisit);
-    instanceCache.followSubscription = subscriptions.followSubscription;
-    instanceCache.scrollToBottomSubscription = subscriptions.scrollToBottomSubscription;
+    currentVisitState = {
+      visit: nextVisit,
+      ...createVisitSubscriptions(followStore, nextVisit),
+    };
+    setVisitState(currentVisitState);
   }
-  const visit = instanceCache.visit;
-  const followSubscription = instanceCache.followSubscription;
-  const scrollToBottomSubscription = instanceCache.scrollToBottomSubscription;
+  const { visit, followSubscription, scrollToBottomSubscription } = currentVisitState;
   const setShowScrollToBottom = (show: boolean) => followStore.setPill(visit, show);
   const subscribeShowScrollToBottom = input.subscribeShowScrollToBottom ?? true;
   const showScrollToBottom = useSyncExternalStore(
@@ -327,7 +315,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
 
   // A run that starts while the live end is followed anchors its user message
   // near the top, unless the previous anchor has not been laid out yet.
-  const observedRun = instanceCache.observedRun;
+  const [observedRun, setObservedRun] = useState<TimelineRunObservation | null>(null);
   const dispatchedUserItem =
     observedRun?.hydrated &&
     observedRun.threadKey === activeThreadKey &&
@@ -346,7 +334,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
       dispatchedUserItem?.item.type === "user_message" ? dispatchedUserItem.item.messageId : null,
   });
   if (!sameRunObservation(runObservation.observation, observedRun)) {
-    instanceCache.observedRun = runObservation.observation;
+    setObservedRun(runObservation.observation);
     const startedRunAnchor = runObservation.anchorMessageId;
     if (startedRunAnchor !== null && !anchorPending && readFollow().mode === "following") {
       if (followStore.readPill(visit)) {

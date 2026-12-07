@@ -147,6 +147,8 @@ export interface RegisteredClaudeDraftPrewarmAdapter {
   ) => Effect.Effect<StandbyClaudeOpenedQuery | null>;
 }
 
+type StandbyClaudeSlotStatus = "warming" | "ready" | "claimed" | "disposed";
+
 interface StandbyClaudeSlot {
   readonly id: string;
   readonly instanceId: ProviderInstanceId;
@@ -162,8 +164,16 @@ interface StandbyClaudeSlot {
   opened: StandbyClaudeOpenedQuery | null;
   bootFiber: Fiber.Fiber<void> | null;
   disposeTimer: Fiber.Fiber<void> | null;
-  claimed: boolean;
-  disposed: boolean;
+  status: StandbyClaudeSlotStatus;
+  reservedByThreadId: ThreadId | null;
+}
+
+function isSlotAvailable(slot: StandbyClaudeSlot): boolean {
+  return slot.status === "warming" || slot.status === "ready";
+}
+
+function isSlotDisposed(slot: StandbyClaudeSlot): boolean {
+  return slot.status === "disposed";
 }
 
 export interface ClaimedStandbyClaude<
@@ -225,6 +235,7 @@ function activePendingClaim(nowMs = performance.now()): PendingClaimProtection |
 }
 
 function isSlotProtectedByPendingClaim(slot: StandbyClaudeSlot): boolean {
+  if (slot.reservedByThreadId !== null) return true;
   const active = activePendingClaim();
   return active !== null && active.cwds.has(slot.cwd);
 }
@@ -264,8 +275,7 @@ export const hasStandbyForCwd = (cwds: string | ReadonlyArray<string>): boolean 
   const slot = activeSlot;
   if (
     slot !== null &&
-    !slot.claimed &&
-    !slot.disposed &&
+    isSlotAvailable(slot) &&
     (slot.opened === null || slot.opened.isAlive()) &&
     normalized.has(slot.cwd)
   ) {
@@ -290,8 +300,9 @@ function modelSelectionKeyOf(selection: ModelSelection): string {
 function disposeSlotEffect(slot: StandbyClaudeSlot, fromTimer = false): Effect.Effect<void> {
   return Effect.uninterruptible(
     Effect.gen(function* () {
-      if (slot.disposed) return;
-      slot.disposed = true;
+      if (slot.status === "disposed") return;
+      slot.status = "disposed";
+      slot.reservedByThreadId = null;
       if (activeSlot === slot) {
         activeSlot = null;
       }
@@ -328,7 +339,7 @@ const scheduleSlotDisposeTimer = Effect.fn("ClaudeDraftPrewarmer.scheduleSlotDis
   function* (slot: StandbyClaudeSlot, scope: Scope.Closeable) {
     return yield* Effect.gen(function* () {
       yield* Effect.sleep(Duration.millis(STANDBY_CLAUDE_IDLE_TTL_MS));
-      while (!slot.claimed && !slot.disposed) {
+      while (isSlotAvailable(slot)) {
         const protectedClaim = activePendingClaim();
         if (protectedClaim === null || !protectedClaim.cwds.has(slot.cwd)) {
           yield* disposeSlotEffect(slot, true);
@@ -371,7 +382,7 @@ export const registerAdapter = (adapter: RegisteredClaudeDraftPrewarmAdapter): v
     previous !== undefined &&
     previous !== adapter &&
     activeSlot !== null &&
-    !activeSlot.claimed &&
+    isSlotAvailable(activeSlot) &&
     activeSlot.instanceId === adapter.instanceId &&
     prewarmerRunFork !== undefined &&
     prewarmerScope !== undefined
@@ -435,7 +446,7 @@ export const lastClaudeSelectionForProject = (
 export const disposeActiveStandby: Effect.Effect<void> = Effect.suspend(() => {
   pendingClaim = null;
   const slot = activeSlot;
-  if (slot === null || slot.claimed) return Effect.void;
+  if (slot === null || !isSlotAvailable(slot)) return Effect.void;
   activeSlot = null;
   return disposeSlotEffect(slot);
 });
@@ -444,7 +455,9 @@ export const disposeActiveStandby: Effect.Effect<void> = Effect.suspend(() => {
 export const disposeStandbyForInstance = (instanceId: ProviderInstanceId): Effect.Effect<void> =>
   Effect.suspend(() => {
     const slot = activeSlot;
-    if (slot === null || slot.claimed || slot.instanceId !== instanceId) return Effect.void;
+    if (slot === null || !isSlotAvailable(slot) || slot.instanceId !== instanceId) {
+      return Effect.void;
+    }
     activeSlot = null;
     return disposeSlotEffect(slot);
   });
@@ -457,7 +470,7 @@ export const disposeStandbyForCwd = (cwd: string): Effect.Effect<void> =>
       pendingClaim = null;
     }
     const slot = activeSlot;
-    if (slot === null || slot.claimed) return Effect.void;
+    if (slot === null || !isSlotAvailable(slot)) return Effect.void;
     if (slot.cwd !== normalized) return Effect.void;
     activeSlot = null;
     return disposeSlotEffect(slot);
@@ -502,10 +515,11 @@ export const triggerWarm = (input: {
 
       // Reuse an already-matching healthy standby and refresh its 20s TTL.
       const existing = activeSlot;
-      if (existing !== null && !existing.claimed && !existing.disposed) {
+      if (existing !== null && isSlotAvailable(existing)) {
         const alive = existing.opened === null || existing.opened.isAlive();
         if (
           alive &&
+          existing.reservedByThreadId === null &&
           existing.instanceId === input.modelSelection.instanceId &&
           existing.cwd === normalizedCwd &&
           existing.modelSelectionKey === selectionKey &&
@@ -515,7 +529,7 @@ export const triggerWarm = (input: {
           if (prevTimer !== null) {
             yield* Fiber.interrupt(prevTimer).pipe(Effect.ignore);
           }
-          if (!existing.claimed && !existing.disposed) {
+          if (isSlotAvailable(existing)) {
             existing.disposeTimer = yield* scheduleSlotDisposeTimer(existing, scope);
           }
           return;
@@ -560,12 +574,12 @@ export const triggerWarm = (input: {
         opened: null,
         bootFiber: null,
         disposeTimer: null,
-        claimed: false,
-        disposed: false,
+        status: "warming",
+        reservedByThreadId: null,
       };
 
       // Re-check right before installing in case another warm raced us while resolving cwd/caps.
-      if (activeSlot !== null && !activeSlot.claimed && !activeSlot.disposed) {
+      if (activeSlot !== null && isSlotAvailable(activeSlot)) {
         if (isSlotProtectedByPendingClaim(activeSlot)) {
           return;
         }
@@ -597,12 +611,13 @@ export const triggerWarm = (input: {
             capabilities,
             subagent: false,
           });
-          if (issued === undefined || slot.disposed) {
+          if (issued === undefined || isSlotDisposed(slot)) {
             if (issued !== undefined) {
               yield* McpSessionRegistry.revokeActiveMcpProviderSession(
                 issued.config.providerSessionId,
               ).pipe(Effect.ignore);
             }
+            slot.status = "disposed";
             yield* Deferred.succeed(slot.ready, null);
             if (activeSlot === slot) activeSlot = null;
             return;
@@ -623,7 +638,7 @@ export const triggerWarm = (input: {
             })
             .pipe(Effect.orElseSucceed(() => null));
 
-          if (localOpened === null || slot.disposed || !localOpened.isAlive()) {
+          if (localOpened === null || isSlotDisposed(slot) || !localOpened.isAlive()) {
             const toClose = localOpened;
             localOpened = null;
             if (toClose !== null) {
@@ -637,20 +652,25 @@ export const triggerWarm = (input: {
             if (mcpId !== undefined) {
               yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpId).pipe(Effect.ignore);
             }
+            slot.status = "disposed";
             yield* Deferred.succeed(slot.ready, null);
             if (activeSlot === slot) activeSlot = null;
             return;
           }
 
           slot.opened = localOpened;
+          if (slot.status === "warming") {
+            slot.status = "ready";
+          }
           yield* Deferred.succeed(slot.ready, localOpened);
         }).pipe(
           Effect.onExit((exit) =>
-            exit._tag === "Success" && !slot.disposed
+            exit._tag === "Success" && !isSlotDisposed(slot)
               ? Effect.void
               : Effect.uninterruptible(
                   Effect.gen(function* () {
-                    if (!slot.claimed) {
+                    // Close when unclaimed OR disposed (e.g. an in-flight claim was interrupted before slot.opened was set).
+                    if (slot.status !== "claimed") {
                       const toClose = localOpened ?? slot.opened;
                       localOpened = null;
                       slot.opened = null;
@@ -688,16 +708,20 @@ export const triggerWarm = (input: {
 };
 
 /**
- * Peeks the pre-allocated `nativeSessionId` of a matching standby (ready or in-flight) so
- * `ensureThread` persists the exact session ID the warm CLI already opened with.
+ * Atomically reserves the pre-allocated `nativeSessionId` of a matching standby (ready or in-flight)
+ * for `threadId` so concurrent fresh threads in the same checkout never share a native session ID.
  */
-export const peekMatchingNativeSessionId = (input: {
+export const reserveMatchingNativeSessionId = (input: {
   readonly instanceId: ProviderInstanceId;
   readonly cwd: string;
   readonly runtimeMode: RuntimeMode;
+  readonly threadId: ThreadId;
 }): string | undefined => {
   const slot = activeSlot;
-  if (slot === null || slot.claimed || slot.disposed) return undefined;
+  if (slot === null || !isSlotAvailable(slot)) return undefined;
+  if (slot.reservedByThreadId !== null && slot.reservedByThreadId !== input.threadId) {
+    return undefined;
+  }
   const normalizedCwd = normalizePathKey(input.cwd);
   if (
     slot.instanceId !== input.instanceId ||
@@ -709,6 +733,7 @@ export const peekMatchingNativeSessionId = (input: {
   if (slot.opened !== null && !slot.opened.isAlive()) {
     return undefined;
   }
+  slot.reservedByThreadId = input.threadId;
   return slot.nativeSessionId;
 };
 
@@ -725,6 +750,7 @@ export const claimStandby = Effect.fn("ClaudeDraftPrewarmer.claimStandby")(funct
   readonly instanceId: ProviderInstanceId;
   readonly cwd: string;
   readonly runtimeMode: RuntimeMode;
+  readonly threadId: ThreadId;
   readonly nativeSessionId: string;
   /** Allows fresh first turns to match on `(instanceId, cwd, runtimeMode)` and adopt the warm session ID. */
   readonly allowAdoptSessionId?: boolean | undefined;
@@ -745,13 +771,16 @@ export const claimStandby = Effect.fn("ClaudeDraftPrewarmer.claimStandby")(funct
     clearPendingClaim(normalizedCwd);
     return yield* recordMiss("no_slot");
   }
-  if (slot.claimed) {
+  if (slot.status === "claimed") {
     clearPendingClaim(normalizedCwd);
     return yield* recordMiss("already_claimed");
   }
-  if (slot.disposed) {
+  if (slot.status === "disposed") {
     clearPendingClaim(normalizedCwd);
     return yield* recordMiss("disposed");
+  }
+  if (slot.reservedByThreadId !== null && slot.reservedByThreadId !== input.threadId) {
+    return yield* recordMiss("reserved_by_other_thread");
   }
 
   const basicMismatch =
@@ -769,9 +798,13 @@ export const claimStandby = Effect.fn("ClaudeDraftPrewarmer.claimStandby")(funct
     if (turnOwnsPendingClaim) {
       clearPendingClaim(normalizedCwd);
     }
+    const reservedForThisThread = slot.reservedByThreadId === input.threadId;
+    if (reservedForThisThread) {
+      slot.reservedByThreadId = null;
+    }
     // Release an unused standby promptly, unless it belongs to another concurrently launching claim.
     if (
-      !isSlotProtectedByPendingClaim(slot) &&
+      (reservedForThisThread || !isSlotProtectedByPendingClaim(slot)) &&
       prewarmerRunFork !== undefined &&
       prewarmerScope !== undefined
     ) {
@@ -783,7 +816,8 @@ export const claimStandby = Effect.fn("ClaudeDraftPrewarmer.claimStandby")(funct
 
   // Atomically transfer ownership out of the standby slot and lift claim protection immediately
   // so subsequent drafts can warm without waiting for any arbitrary cooldown.
-  slot.claimed = true;
+  slot.status = "claimed";
+  slot.reservedByThreadId = input.threadId;
   activeSlot = null;
   clearPendingClaim(slot.cwd);
   const timer = slot.disposeTimer;

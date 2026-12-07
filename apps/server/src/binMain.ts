@@ -49,12 +49,14 @@ const SERVER_INJECTED_MALLOC_DEFAULTS: ReadonlyArray<readonly [string, string]> 
 function stripServerInjectedMallocEnv(): void {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Pre-Effect startup strips Desktop-injected Linux glibc tuning before spawning children.
   if (process.platform !== "linux") return;
+  const shouldStrip = process.env.T3CODE_STRIP_INJECTED_MALLOC_ENV === "1";
   if (process.env.T3CODE_RESTORE_MALLOC_ENV !== undefined) {
     delete process.env.T3CODE_RESTORE_MALLOC_ENV;
   }
   if (process.env.T3CODE_STRIP_INJECTED_MALLOC_ENV !== undefined) {
     delete process.env.T3CODE_STRIP_INJECTED_MALLOC_ENV;
   }
+  if (!shouldStrip) return;
   for (const [key, defaultValue] of SERVER_INJECTED_MALLOC_DEFAULTS) {
     if (process.env[key] === defaultValue) {
       delete process.env[key];

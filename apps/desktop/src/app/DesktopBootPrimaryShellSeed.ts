@@ -236,7 +236,7 @@ function readBootPrimaryShellSeedFromSqlite(stateDir: string): SeedSnapshotResul
         db.close();
       }
     } catch {
-      return encodeEmptyBootSeed(environmentId.value, environmentLabel);
+      return undefined;
     }
 
     const projects: OrchestrationProjectShell[] = [];

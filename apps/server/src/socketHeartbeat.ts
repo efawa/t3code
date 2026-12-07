@@ -31,8 +31,14 @@ function readRemoteAddress(source: unknown): string | undefined {
   return candidate.socket?.remoteAddress ?? candidate.remoteAddress ?? undefined;
 }
 
-/** Direct loopback sockets (no reverse proxy forwarding headers) do not need 20s idle Pongs. */
-function isDirectLoopbackRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+/**
+ * Direct primary loopback sockets that opt in via `t3LocalDirect=1` (and have no reverse-proxy
+ * forwarding headers) do not need 20s idle Pongs. SSH-tunneled loopback connections omit this
+ * flag so both ends keep liveness detection across network drops and sleep/wake.
+ */
+function isDirectLocalPrimaryLoopbackRequest(
+  request: HttpServerRequest.HttpServerRequest,
+): boolean {
   const remoteAddress = readRemoteAddress(request.source);
   if (remoteAddress === undefined || !isLoopbackIp(remoteAddress)) return false;
   if (
@@ -43,7 +49,9 @@ function isDirectLoopbackRequest(request: HttpServerRequest.HttpServerRequest): 
   ) {
     return false;
   }
-  return true;
+  const queryIndex = request.url.indexOf("?");
+  if (queryIndex === -1) return false;
+  return new URLSearchParams(request.url.slice(queryIndex + 1)).get("t3LocalDirect") === "1";
 }
 
 /** Server side: writes a heartbeat frame after an idle interval for as long as the writer is open. */
@@ -51,14 +59,17 @@ export function withSocketHeartbeat(
   socket: Socket.Socket,
   request?: HttpServerRequest.HttpServerRequest,
 ): Socket.Socket {
-  if (request !== undefined && isDirectLoopbackRequest(request)) {
+  if (request !== undefined && isDirectLocalPrimaryLoopbackRequest(request)) {
     return socket;
   }
   return Socket.make({
     reader: socket.reader,
     writer: Effect.gen(function* () {
       const ambientRequest = yield* Effect.serviceOption(HttpServerRequest.HttpServerRequest);
-      if (Option.isSome(ambientRequest) && isDirectLoopbackRequest(ambientRequest.value)) {
+      if (
+        Option.isSome(ambientRequest) &&
+        isDirectLocalPrimaryLoopbackRequest(ambientRequest.value)
+      ) {
         return yield* socket.writer;
       }
 

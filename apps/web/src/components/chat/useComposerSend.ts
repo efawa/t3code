@@ -80,7 +80,9 @@ import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import {
   beginBackgroundDraftSubmissionByRef,
+  beginDraftLaunchByRef,
   clearBackgroundDraftSubmissionByRef,
+  clearDraftLaunchByRef,
   finalizePromotedDraftThreadByRef,
   markPromotedDraftThreadByRef,
   restoreFailedDraftThread,
@@ -1688,8 +1690,12 @@ export function useComposerSend(input: ComposerSendInput) {
     const sentDraftThreadRef = isLocalDraftThread
       ? scopeThreadRef(environmentId, threadIdForSend)
       : null;
-    // Wait until launchThread confirms the server thread exists before promoting foreground drafts;
-    // promoting before thread.create causes subscribeThread to hit ThreadNotFound and sleep 250ms.
+    // Mark foreground drafts as launching immediately before clearing content so New Thread /
+    // Cmd+N never reuses or deletes the in-flight draft, while keeping detail subscription
+    // deferred until launchThread confirms the server thread exists.
+    if (sentDraftThreadRef) {
+      beginDraftLaunchByRef(sentDraftThreadRef);
+    }
     clearComposerDraftContent(composerDraftTarget);
     // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
     if (currentRouteThreadKeyRef.current === routeThreadKey) {
@@ -1915,6 +1921,9 @@ export function useComposerSend(input: ComposerSendInput) {
     }
 
     if (failure !== null) {
+      if (sentDraftThreadRef) {
+        clearDraftLaunchByRef(sentDraftThreadRef);
+      }
       if (isLocalDraftThread && draftId && draftThread) {
         const failureError = squashAtomCommandFailure(failure);
         restoreFailedDraftThread(

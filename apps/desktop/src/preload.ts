@@ -35,6 +35,7 @@ function isSnapShotEvent(value: unknown): value is DesktopSnapShotEvent {
 exposeClerkBridge({ passkeys: true });
 
 interface PreloadBootPayload {
+  readonly bootId?: string;
   readonly branding?: ReturnType<DesktopBridge["getAppBranding"]>;
   readonly primaryPasteEnabled?: boolean;
   readonly localEnvironmentEnabled?: boolean;
@@ -62,8 +63,26 @@ const preloadBoot: PreloadBootPayload | null = (() => {
   }
 })();
 
+// Electron freezes `additionalArguments` for the lifetime of a BrowserWindow, so mutable boot
+// snapshots must be consumed only on the first document load of that window (not Cmd+R reloads
+// or `render-process-gone` crash recoveries).
+const PRELOAD_BOOT_CONSUMED_STORAGE_KEY = "t3code:preload-boot-id-v1";
+const isInitialWindowBoot = (() => {
+  const bootId = typeof preloadBoot?.bootId === "string" ? preloadBoot.bootId : null;
+  if (bootId === null) return false;
+  try {
+    if (window.localStorage.getItem(PRELOAD_BOOT_CONSUMED_STORAGE_KEY) === bootId) {
+      return false;
+    }
+    window.localStorage.setItem(PRELOAD_BOOT_CONSUMED_STORAGE_KEY, bootId);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 // Runs before any app script reads localStorage. See DesktopLegacyLocalStorage.
-if (preloadBoot?.hasLegacyLocalStorage !== false) {
+if (!isInitialWindowBoot || preloadBoot?.hasLegacyLocalStorage !== false) {
   try {
     const legacyItems: unknown = ipcRenderer.sendSync(
       IpcChannels.TAKE_LEGACY_LOCAL_STORAGE_CHANNEL,
@@ -78,35 +97,37 @@ if (preloadBoot?.hasLegacyLocalStorage !== false) {
 
 // Seed first-pass boot hints from persisted desktop state before renderer scripts execute,
 // while preserving any live localStorage values already written by a previous session.
-try {
-  if (
-    preloadBoot?.onboardingCompletedHint === true &&
-    window.localStorage.getItem("t3code:onboarding-completed-v1") !== "1"
-  ) {
-    window.localStorage.setItem("t3code:onboarding-completed-v1", "1");
-  }
-  if (
-    typeof preloadBoot?.bootPrimaryShellSeedJson === "string" &&
-    preloadBoot.bootPrimaryShellSeedJson.length > 0 &&
-    window.localStorage.getItem("t3code:boot-shell-v1") === null
-  ) {
-    window.localStorage.setItem("t3code:boot-shell-v1", preloadBoot.bootPrimaryShellSeedJson);
-  }
-} catch {}
+if (isInitialWindowBoot) {
+  try {
+    if (
+      preloadBoot?.onboardingCompletedHint === true &&
+      window.localStorage.getItem("t3code:onboarding-completed-v1") !== "1"
+    ) {
+      window.localStorage.setItem("t3code:onboarding-completed-v1", "1");
+    }
+    if (
+      typeof preloadBoot?.bootPrimaryShellSeedJson === "string" &&
+      preloadBoot.bootPrimaryShellSeedJson.length > 0 &&
+      window.localStorage.getItem("t3code:boot-shell-v1") === null
+    ) {
+      window.localStorage.setItem("t3code:boot-shell-v1", preloadBoot.bootPrimaryShellSeedJson);
+    }
+  } catch {}
 
-// Hand off persisted client settings via sessionStorage so the renderer hydrates synchronously on Frame 0.
-try {
-  if (
-    preloadBoot?.initialClientSettings !== null &&
-    typeof preloadBoot?.initialClientSettings === "object" &&
-    window.sessionStorage.getItem("t3code:boot-client-settings-v1") === null
-  ) {
-    window.sessionStorage.setItem(
-      "t3code:boot-client-settings-v1",
-      JSON.stringify(preloadBoot.initialClientSettings),
-    );
-  }
-} catch {}
+  // Hand off persisted client settings via sessionStorage so the renderer hydrates synchronously on Frame 0.
+  try {
+    if (
+      preloadBoot?.initialClientSettings !== null &&
+      typeof preloadBoot?.initialClientSettings === "object" &&
+      window.sessionStorage.getItem("t3code:boot-client-settings-v1") === null
+    ) {
+      window.sessionStorage.setItem(
+        "t3code:boot-client-settings-v1",
+        JSON.stringify(preloadBoot.initialClientSettings),
+      );
+    }
+  } catch {}
+}
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Electron exposes the client platform in its sandboxed preload process.
 const clientPlatform = process.platform;
@@ -134,9 +155,13 @@ const syncHtmlFullscreen = () => {
     element !== null && element.tagName !== "WEBVIEW",
   );
 };
-// A reload or renderer crash never reports the old document's exit, so sync on boot only when
-// the document starts fullscreen or the window was already fullscreen before reload.
-if (document.fullscreenElement !== null || preloadBoot?.windowFullscreen === true) {
+// A reload or renderer crash never reports the old document's exit, so always sync on reloads
+// or crash recovery, and skip only on initial window boot when the window starts non-fullscreen.
+if (
+  !isInitialWindowBoot ||
+  document.fullscreenElement !== null ||
+  preloadBoot?.windowFullscreen === true
+) {
   syncHtmlFullscreen();
 }
 document.addEventListener("fullscreenchange", syncHtmlFullscreen);
@@ -217,14 +242,15 @@ let cachedPreferredSystemLanguages: readonly string[] | undefined = Array.isArra
   ? preloadBoot.preferredSystemLanguages.filter((tag): tag is string => typeof tag === "string")
   : undefined;
 let cachedLocalEnvironmentEnabled: boolean | undefined =
-  typeof preloadBoot?.localEnvironmentEnabled === "boolean"
+  isInitialWindowBoot && typeof preloadBoot?.localEnvironmentEnabled === "boolean"
     ? preloadBoot.localEnvironmentEnabled
     : undefined;
 let cachedLocalEnvironmentBootstraps:
   | ReturnType<DesktopBridge["getLocalEnvironmentBootstraps"]>
-  | undefined = Array.isArray(preloadBoot?.localEnvironmentBootstraps)
-  ? preloadBoot.localEnvironmentBootstraps
-  : undefined;
+  | undefined =
+  isInitialWindowBoot && Array.isArray(preloadBoot?.localEnvironmentBootstraps)
+    ? preloadBoot.localEnvironmentBootstraps
+    : undefined;
 let cachedLocalEnvironmentBootstrapsExpiresAt =
   cachedLocalEnvironmentBootstraps !== undefined
     ? (() => {
@@ -233,15 +259,19 @@ let cachedLocalEnvironmentBootstrapsExpiresAt =
       })()
     : 0;
 let cachedWindowFullscreenState: boolean | undefined =
-  typeof preloadBoot?.windowFullscreen === "boolean" ? preloadBoot.windowFullscreen : undefined;
-let hasInitialClientSettings = preloadBoot !== null && "initialClientSettings" in preloadBoot;
+  isInitialWindowBoot && typeof preloadBoot?.windowFullscreen === "boolean"
+    ? preloadBoot.windowFullscreen
+    : undefined;
+let hasInitialClientSettings =
+  isInitialWindowBoot && preloadBoot !== null && "initialClientSettings" in preloadBoot;
 let initialClientSettings: ClientSettings | null =
   hasInitialClientSettings &&
   (preloadBoot?.initialClientSettings === null ||
     typeof preloadBoot?.initialClientSettings === "object")
     ? (preloadBoot.initialClientSettings ?? null)
     : null;
-let initialConnectionCatalogNull = preloadBoot?.initialConnectionCatalogNull === true;
+let initialConnectionCatalogNull =
+  isInitialWindowBoot && preloadBoot?.initialConnectionCatalogNull === true;
 
 if (clientPlatform === "darwin") {
   ipcRenderer.on(

@@ -47,7 +47,11 @@ import {
   legacyThreadPullRequestKey,
   threadPullRequestKeyOf,
 } from "../sourceControl/threadPullRequests.ts";
-import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
+import {
+  NO_PR_RECHECK_MIN_MS,
+  makeNoPullRequestRechecks,
+  nextNoPullRequestRecheckAtMs,
+} from "./noPullRequestRechecks.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -62,20 +66,7 @@ export interface SettlementPullRequest {
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const MIN_SWEEP_INTERVAL_MS = 60 * 1_000;
 const NO_REMOTE_SWEEP_INTERVAL_MS = 15 * 60 * 1_000;
-const NO_PR_RECHECK_MIN_MS = 30 * 60 * 1_000;
-const NO_PR_RECHECK_MAX_MS = 24 * 60 * 60 * 1_000;
-const NO_PR_RECHECK_IDLE_DIVISOR = 12;
 const SETTLE_SCRIPT_SLOT_TIMEOUT = "5 minutes";
-
-function nextNoPullRequestRecheckAtMs(readAtMs: number, activityAtMs: number): number {
-  const linearDueAtMs = Math.ceil(
-    (NO_PR_RECHECK_IDLE_DIVISOR * readAtMs - activityAtMs) / (NO_PR_RECHECK_IDLE_DIVISOR - 1),
-  );
-  return Math.min(
-    readAtMs + NO_PR_RECHECK_MAX_MS,
-    Math.max(readAtMs + NO_PR_RECHECK_MIN_MS, linearDueAtMs),
-  );
-}
 
 function toMillis(value: DateTime.Utc | null | undefined): number | null {
   return value == null ? null : DateTime.toEpochMillis(value);

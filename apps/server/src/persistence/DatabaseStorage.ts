@@ -65,18 +65,15 @@ const make = Effect.gen(function* () {
   let statusSubscribers = 0;
   const restart = yield* ServerRestart;
   const reclaimFiles = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
-  let reclaimFailureLoaded = false;
-  let reclaimFailure: string | undefined;
-  const loadReclaimFailure = Effect.suspend(() =>
-    reclaimFailureLoaded
-      ? Effect.void
-      : fs.readFileString(reclaimFiles.failure).pipe(
-          Effect.option,
-          Effect.map((value) => {
-            reclaimFailure = Option.getOrUndefined(value);
-            reclaimFailureLoaded = true;
-          }),
-        ),
+  let reclaimFailureCleared = false;
+  const readInitialReclaimFailure = yield* Effect.cached(
+    fs.readFileString(reclaimFiles.failure).pipe(
+      Effect.option,
+      Effect.map((value) => (reclaimFailureCleared ? undefined : Option.getOrUndefined(value))),
+    ),
+  );
+  const currentReclaimFailure = Effect.suspend(() =>
+    reclaimFailureCleared ? Effect.undefined : readInitialReclaimFailure,
   );
 
   // The notice shows host-shell quoting verbatim; desktop needs its launcher because t3 is absent from PATH.
@@ -127,9 +124,10 @@ const make = Effect.gen(function* () {
   });
   const publishStatus = Effect.gen(function* () {
     if (!doctorTargetsThisDatabase) return;
-    yield* loadReclaimFailure;
-    const [compactCommand, { databaseBytes, reclaimableBytes, incrementalVacuum }] =
-      yield* Effect.all([getCompactCommand, readPages], { concurrency: "unbounded" });
+    const [reclaimFailure, compactCommand, { databaseBytes, reclaimableBytes, incrementalVacuum }] =
+      yield* Effect.all([currentReclaimFailure, getCompactCommand, readPages], {
+        concurrency: "unbounded",
+      });
     const next: DatabaseStorageStatus = {
       databaseBytes,
       reclaimableBytes,
@@ -321,9 +319,8 @@ const make = Effect.gen(function* () {
         reason: `Reclaiming needs ${formatGiB(shortfall.neededBytes)} of free disk space on this machine. ${formatGiB(shortfall.freeBytes)} is free.`,
       });
     }
+    reclaimFailureCleared = true;
     yield* fs.remove(reclaimFiles.failure, { force: true });
-    reclaimFailureLoaded = true;
-    reclaimFailure = undefined;
     yield* publishStatus;
     const requestedAt = yield* Clock.currentTimeMillis;
     // One step: a request interrupted between them would repair on some unrelated later exit.

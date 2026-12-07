@@ -1,5 +1,6 @@
 import {
   scopedProjectKey,
+  scopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
@@ -282,14 +283,25 @@ export function createNewThreadHandler(router: AnyRouter) {
     const storedDraftThreadRef = storedDraftThread
       ? scopeThreadRef(storedDraftThread.environmentId, storedDraftThread.threadId)
       : null;
+    const launchingDraftThreadKeys = useComposerDraftStore.getState().launchingDraftThreadKeys;
+    const storedDraftLaunching =
+      storedDraftThreadRef !== null &&
+      launchingDraftThreadKeys?.[scopedThreadKey(storedDraftThreadRef)] === true;
+    const storedDraftHasServerShell =
+      storedDraftThreadRef !== null && readThreadShell(storedDraftThreadRef) !== null;
     const reusableStoredDraftThread =
       storedDraftThread !== null &&
       storedDraftThread.promotedTo == null &&
       storedDraftThreadRef !== null &&
-      readThreadShell(storedDraftThreadRef) === null
+      !storedDraftLaunching &&
+      !storedDraftHasServerShell
         ? storedDraftThread
         : null;
-    if (storedDraftThreadRef && reusableStoredDraftThread === null) {
+    if (
+      storedDraftThreadRef &&
+      storedDraftThread !== null &&
+      (storedDraftThread.promotedTo != null || storedDraftHasServerShell)
+    ) {
       markPromotedDraftThreadByRef(storedDraftThreadRef);
     }
     const emptyStoredDraftThread =
@@ -415,6 +427,11 @@ export function createNewThreadHandler(router: AnyRouter) {
       currentRouteTarget?.kind === "draft" &&
       latestActiveDraftThread.logicalProjectKey === logicalProjectKey &&
       latestActiveDraftThread.promotedTo == null &&
+      launchingDraftThreadKeys?.[
+        scopedThreadKey(
+          scopeThreadRef(latestActiveDraftThread.environmentId, latestActiveDraftThread.threadId),
+        )
+      ] !== true &&
       !composerDraftHasUserContent(getComposerDraft(currentRouteTarget.draftId))
     ) {
       const explicitWorkspaceOptions =

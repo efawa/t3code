@@ -82,8 +82,6 @@ import * as TaskFolders from "../workspace/TaskFolders.ts";
 
 // Bounds the background branch-naming LLM call so a rate-limited provider does not hang forever.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
-// Caps how long deferred branch naming waits for Turn 1 to finish before renaming anyway.
-const BRANCH_NAME_DEFER_MAX_WAIT = Duration.seconds(5);
 const VERIFIED_BASE_REF_TTL_MS = 30_000;
 const MAX_VERIFIED_BASE_REFS = 128;
 
@@ -651,7 +649,7 @@ const make = Effect.gen(function* () {
           Stream.runHead,
           Effect.asVoid,
         );
-    }).pipe(Effect.timeoutOption(BRANCH_NAME_DEFER_MAX_WAIT), Effect.ignoreCause);
+    }).pipe(Effect.ignoreCause);
   });
 
   const persistRenamedBranchMetadata = Effect.fn(
@@ -712,8 +710,8 @@ const make = Effect.gen(function* () {
     }
   });
 
-  // Defers spawning a cold LLM CLI for branch naming until Turn 1 settles (or a short cap)
-  // so it never starves CPU/event-loop during first-word latency.
+  // Defers spawning a cold LLM CLI for standby branch naming until Turn 1 settles so it neither
+  // starves first-word latency nor races `git branch -m` against Turn 1 agent git commands.
   const runDeferredBranchRename = Effect.fnUntraced(function* (input: {
     readonly commandId: CommandId;
     readonly projectId: ProjectId;
@@ -735,6 +733,7 @@ const make = Effect.gen(function* () {
     if (
       shell === null ||
       shell.deletedAt !== null ||
+      shell.activeRunId !== null ||
       shell.branch !== input.oldBranch ||
       shell.worktreePath !== input.worktreeCwd
     ) {
@@ -751,6 +750,7 @@ const make = Effect.gen(function* () {
     if (
       stillMatches === null ||
       stillMatches.deletedAt !== null ||
+      stillMatches.activeRunId !== null ||
       stillMatches.branch !== input.oldBranch ||
       stillMatches.worktreePath !== input.worktreeCwd
     ) {
@@ -1727,8 +1727,11 @@ const make = Effect.gen(function* () {
           }
         }
       }
-      // Let the agent turn start immediately on the temporary branch while branchRename finishes
-      // asynchronously under git's workspace lock + expectedBranch metadata guard.
+      // Wait for non-standby branch renames before releasing the agent so `git branch -m` never
+      // races Turn 1 git commands; standby claims defer naming until Turn 1 settles.
+      if (branchRename !== null) {
+        yield* Fiber.join(branchRename);
+      }
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
       yield* Effect.gen(function* () {

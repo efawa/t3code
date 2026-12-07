@@ -137,19 +137,24 @@ const make = Effect.gen(function* () {
     ),
   );
 
+  let nextFallbackTickAtMs: number | null = null;
   const nextWakeDelayMs = Effect.gen(function* () {
     const current = yield* Ref.get(sources);
-    if (current.size === 0) return Infinity;
+    if (current.size === 0) {
+      nextFallbackTickAtMs = null;
+      return Infinity;
+    }
     const nowMs = yield* Clock.currentTimeMillis;
     let minDelayMs = Infinity;
+    let needsFallbackPoll = false;
     for (const entry of current.values()) {
       if (entry.dueHint === undefined) {
-        minDelayMs = Math.min(minDelayMs, DEFAULT_POLL_INTERVAL_MS);
+        needsFallbackPoll = true;
         continue;
       }
       const dueAtMs = yield* entry.dueHint.nextDueAtMs;
       if (dueAtMs === null) {
-        minDelayMs = Math.min(minDelayMs, DEFAULT_POLL_INTERVAL_MS);
+        needsFallbackPoll = true;
       } else if (dueAtMs !== Infinity) {
         const remainingMs = dueAtMs - nowMs;
         if (remainingMs > 0) {
@@ -157,9 +162,16 @@ const make = Effect.gen(function* () {
         } else if (!entry.isRunning() && entry.lastDispatchedDueAtMs !== dueAtMs) {
           return 0;
         } else {
-          minDelayMs = Math.min(minDelayMs, DEFAULT_POLL_INTERVAL_MS);
+          needsFallbackPoll = true;
         }
       }
+    }
+    if (needsFallbackPoll) {
+      // Keep an absolute fallback deadline so frequent wakeup signals cannot starve polling.
+      nextFallbackTickAtMs ??= nowMs + DEFAULT_POLL_INTERVAL_MS;
+      minDelayMs = Math.min(minDelayMs, Math.max(0, nextFallbackTickAtMs - nowMs));
+    } else {
+      nextFallbackTickAtMs = null;
     }
     return minDelayMs;
   });
@@ -176,11 +188,13 @@ const make = Effect.gen(function* () {
           continue;
         }
         if (delayMs === 0) {
+          nextFallbackTickAtMs = null;
           yield* tick;
           continue;
         }
         const woke = yield* Queue.take(wakeup).pipe(Effect.timeoutOption(Duration.millis(delayMs)));
         if (Option.isNone(woke)) {
+          nextFallbackTickAtMs = null;
           yield* tick;
         }
       }

@@ -1,7 +1,16 @@
-const RECHECK_MIN_MS = 30 * 60 * 1_000;
+export const NO_PR_RECHECK_MIN_MS = 30 * 60 * 1_000;
+const RECHECK_MIN_MS = NO_PR_RECHECK_MIN_MS;
 const RECHECK_MAX_MS = 24 * 60 * 60 * 1_000;
 const RECHECK_IDLE_DIVISOR = 12;
 const RECHECKS_PER_SWEEP = 4;
+
+/** Next timestamp when a branch that had no pull request at `readAtMs` becomes due for recheck. */
+export function nextNoPullRequestRecheckAtMs(readAtMs: number, activityAtMs: number): number {
+  const linearDueAtMs = Math.ceil(
+    (RECHECK_IDLE_DIVISOR * readAtMs - activityAtMs) / (RECHECK_IDLE_DIVISOR - 1),
+  );
+  return Math.min(readAtMs + RECHECK_MAX_MS, Math.max(readAtMs + RECHECK_MIN_MS, linearDueAtMs));
+}
 
 /**
  * Schedules a sweep's branch lookups, so their git work does not grow with the number of idle

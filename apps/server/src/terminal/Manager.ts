@@ -152,12 +152,6 @@ const TERMINAL_ENV_BLOCKLIST = new Set([
   "ZELLIJ_SESSION_NAME",
   "ZELLIJ_PANE_ID",
 ]);
-// Server-injected Linux glibc tuning defaults must not leak into user terminal shells.
-const SERVER_INJECTED_MALLOC_DEFAULTS: ReadonlyMap<string, string> = new Map([
-  ["MALLOC_ARENA_MAX", "2"],
-  ["MALLOC_TRIM_THRESHOLD_", "131072"],
-  ["MALLOC_MMAP_THRESHOLD_", "131072"],
-]);
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 const MAX_TERMINAL_LABEL_LENGTH = 128;
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
@@ -1898,7 +1892,6 @@ function createTerminalSpawnEnv(
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
     if (shouldExcludeTerminalEnvKey(key)) continue;
-    if (platform === "linux" && SERVER_INJECTED_MALLOC_DEFAULTS.get(key) === value) continue;
     if (unset.has(envName(key))) continue;
     if (platform === "win32") {
       const normalizedKey = key.toUpperCase();

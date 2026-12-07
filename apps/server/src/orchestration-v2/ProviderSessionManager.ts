@@ -697,7 +697,7 @@ export const layerWithOptions = (
       }) => `${input.providerSessionId}\u0000${input.threadId}`;
       let nextIdleOrder = 0;
       let openingExclusiveSessions = 0;
-      const evictingIdleKeys = new Set<string>();
+      const evictingIdleKeys = new Map<string, symbol>();
       const canResumeSession = (runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime) =>
         runtime.canResumeAfterRestart ??
         runtime.providerSession.capabilities.turns.supportsNativeResume === true;
@@ -2113,7 +2113,8 @@ export const layerWithOptions = (
       }): Effect.fn.Return<void> {
         const key = sessionKey(input.providerSessionId);
         if (evictingIdleKeys.has(key)) return;
-        evictingIdleKeys.add(key);
+        const attemptToken = Symbol("idle-evict");
+        evictingIdleKeys.set(key, attemptToken);
         yield* Effect.gen(function* () {
           const current = yield* Ref.get(sessions);
           const entry = current.get(key);
@@ -2222,7 +2223,9 @@ export const layerWithOptions = (
               const retryDelayMs = Math.min(IDLE_EVICTION_GUARD_RETRY_MS, idleMs);
               if (retryDelayMs > 0 && retryDelayMs < idleMs) {
                 yield* Effect.sleep(Duration.millis(retryDelayMs));
-                evictingIdleKeys.delete(key);
+                if (evictingIdleKeys.get(key) === attemptToken) {
+                  evictingIdleKeys.delete(key);
+                }
                 yield* evictExcessIdleExclusiveSessions(undefined, remainingRetries - 1);
               }
             }
@@ -2230,7 +2233,9 @@ export const layerWithOptions = (
         }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
-              evictingIdleKeys.delete(key);
+              if (evictingIdleKeys.get(key) === attemptToken) {
+                evictingIdleKeys.delete(key);
+              }
             }),
           ),
         );

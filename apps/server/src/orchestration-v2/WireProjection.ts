@@ -801,14 +801,15 @@ export function makeLiveBodyDeduper(): (
   return (item) => {
     if (item.kind === "snapshot") {
       // The client now holds exactly these records; their bodies are never blanked.
+      // Only the trailing LIVE_DEDUPE_MEMORY entries survive eviction, so skip hashing earlier ones.
       const { messages, checkpoints, subagents: records } = item.projection;
-      for (const message of messages) {
+      for (const message of messages.slice(-LIVE_DEDUPE_MEMORY)) {
         remember(messageText, message.id, makeMessageTextDigest(message.text));
       }
-      for (const checkpoint of checkpoints) {
+      for (const checkpoint of checkpoints.slice(-LIVE_DEDUPE_MEMORY)) {
         remember(checkpointFiles, checkpoint.id, digestCheckpointFiles(checkpoint.files));
       }
-      for (const subagent of records) rememberSubagent(subagent);
+      for (const subagent of records.slice(-LIVE_DEDUPE_MEMORY)) rememberSubagent(subagent);
       return item;
     }
     if (item.kind === "text-delta") {

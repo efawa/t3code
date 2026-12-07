@@ -31,7 +31,10 @@ import { makeLinkedThreadsChangeDetector } from "../pullRequest/linkedThreads.ts
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
-import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
+import {
+  makeNoPullRequestRechecks,
+  nextNoPullRequestRecheckAtMs,
+} from "./noPullRequestRechecks.ts";
 import {
   threadPullRequestKeysEqual,
   threadPullRequestsOf,
@@ -115,19 +118,6 @@ const BACKFILL_THREADS = 64;
 const REPOSITORY_LOOKUP_CONCURRENCY = 4;
 const ACTIVE_SWEEP_INTERVAL_MS = 60 * 1_000;
 const NO_REMOTE_SWEEP_INTERVAL_MS = 15 * 60 * 1_000;
-const NO_PR_RECHECK_MIN_MS = 30 * 60 * 1_000;
-const NO_PR_RECHECK_MAX_MS = 24 * 60 * 60 * 1_000;
-const NO_PR_RECHECK_IDLE_DIVISOR = 12;
-
-function nextNoPullRequestRecheckAtMs(readAtMs: number, activityAtMs: number): number {
-  const linearDueAtMs = Math.ceil(
-    (NO_PR_RECHECK_IDLE_DIVISOR * readAtMs - activityAtMs) / (NO_PR_RECHECK_IDLE_DIVISOR - 1),
-  );
-  return Math.min(
-    readAtMs + NO_PR_RECHECK_MAX_MS,
-    Math.max(readAtMs + NO_PR_RECHECK_MIN_MS, linearDueAtMs),
-  );
-}
 
 interface RefreshRequest {
   readonly threadId: ThreadId | null;

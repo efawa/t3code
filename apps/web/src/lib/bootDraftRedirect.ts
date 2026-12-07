@@ -1,4 +1,8 @@
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopeProjectRef,
+  scopedThreadKey,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import {
   deriveLogicalProjectKeyFromSettings,
   selectProjectGroupingSettings,
@@ -168,14 +172,26 @@ function openBootDraftInternal(): PreparedBootDraft | null {
   const storedDraftThreadRef = storedDraftThread
     ? scopeThreadRef(storedDraftThread.environmentId, storedDraftThread.threadId)
     : null;
+  const storedDraftLaunching =
+    storedDraftThreadRef !== null &&
+    store.launchingDraftThreadKeys?.[scopedThreadKey(storedDraftThreadRef)] === true;
+  const storedDraftHasServerShell =
+    storedDraftThreadRef !== null &&
+    hasHydratedProjects &&
+    readThreadShell(storedDraftThreadRef) !== null;
   const reusableStoredDraftThread =
     storedDraftThread !== null &&
     storedDraftThread.promotedTo == null &&
     storedDraftThreadRef !== null &&
-    (!hasHydratedProjects || readThreadShell(storedDraftThreadRef) === null)
+    !storedDraftLaunching &&
+    !storedDraftHasServerShell
       ? storedDraftThread
       : null;
-  if (storedDraftThreadRef && reusableStoredDraftThread === null) {
+  if (
+    storedDraftThreadRef &&
+    storedDraftThread !== null &&
+    (storedDraftThread.promotedTo != null || storedDraftHasServerShell)
+  ) {
     markPromotedDraftThreadByRef(storedDraftThreadRef);
   }
   const emptyStoredDraftThread =

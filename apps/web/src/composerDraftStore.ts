@@ -692,6 +692,7 @@ interface ComposerDraftStoreState {
   draftsByThreadKey: Record<string, ComposerThreadDraftState>;
   draftThreadsByThreadKey: Record<string, DraftThreadState>;
   logicalProjectDraftThreadKeyByLogicalProjectKey: Record<string, string>;
+  launchingDraftThreadKeys: Record<string, true>;
   backgroundSubmissionThreadKeys: Record<string, true>;
   /**
    * Ephemeral target while a new-thread navigation commits so the view switches synchronously
@@ -1954,6 +1955,18 @@ function isDraftThreadPromoting(draftThread: DraftThreadState | null | undefined
   return draftThread?.promotedTo !== null && draftThread?.promotedTo !== undefined;
 }
 
+function isDraftThreadLaunching(
+  state: Pick<ComposerDraftStoreState, "launchingDraftThreadKeys">,
+  draftThread: DraftThreadState | null | undefined,
+): boolean {
+  if (!draftThread) return false;
+  return (
+    state.launchingDraftThreadKeys?.[
+      scopedThreadKey(scopeThreadRef(draftThread.environmentId, draftThread.threadId))
+    ] === true
+  );
+}
+
 function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThreadState): boolean {
   return (
     !!left &&
@@ -3021,6 +3034,7 @@ function reduceLogicalProjectDraftThreadId(
       previousThreadKeyForLogicalProject,
     ) &&
     !isDraftThreadPromoting(previousDraftThread) &&
+    !isDraftThreadLaunching(state, previousDraftThread) &&
     !composerDraftHasUserContent(state.draftsByThreadKey[previousThreadKeyForLogicalProject]) &&
     !draftThreadHasOpenPreview(previousDraftThread)
   ) {
@@ -3275,6 +3289,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         draftsByThreadKey: {},
         draftThreadsByThreadKey: {},
         logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+        launchingDraftThreadKeys: {},
         backgroundSubmissionThreadKeys: {},
         pendingDraftNavigation: null,
         promotedDraftRedirects: {},
@@ -4971,6 +4986,25 @@ export function subscribeComposerDraftModelReconciliation(input: {
   };
 }
 
+export function beginDraftLaunchByRef(threadRef: ScopedThreadRef): void {
+  const threadKey = scopedThreadKey(threadRef);
+  useComposerDraftStore.setState((state) => ({
+    launchingDraftThreadKeys: { ...state.launchingDraftThreadKeys, [threadKey]: true },
+  }));
+}
+
+export function clearDraftLaunchByRef(threadRef: ScopedThreadRef): void {
+  const threadKey = scopedThreadKey(threadRef);
+  useComposerDraftStore.setState((state) => {
+    if (!state.launchingDraftThreadKeys[threadKey]) {
+      return state;
+    }
+    const launchingDraftThreadKeys = { ...state.launchingDraftThreadKeys };
+    delete launchingDraftThreadKeys[threadKey];
+    return { launchingDraftThreadKeys };
+  });
+}
+
 export function beginBackgroundDraftSubmissionByRef(threadRef: ScopedThreadRef): void {
   const threadKey = scopedThreadKey(threadRef);
   useComposerDraftStore.setState((state) => ({
@@ -5035,6 +5069,11 @@ export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): vo
         return false;
       }),
     ) as Record<string, ComposerThreadDraftState>;
+    const nextLaunchingDraftThreadKeys = Object.fromEntries(
+      Object.entries(state.launchingDraftThreadKeys).filter(
+        ([threadKey]) => parseScopedThreadKey(threadKey)?.environmentId !== environmentId,
+      ),
+    ) as Record<string, true>;
     const nextBackgroundSubmissionThreadKeys = Object.fromEntries(
       Object.entries(state.backgroundSubmissionThreadKeys).filter(
         ([threadKey]) => parseScopedThreadKey(threadKey)?.environmentId !== environmentId,
@@ -5050,6 +5089,7 @@ export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): vo
       draftsByThreadKey: nextDrafts,
       draftThreadsByThreadKey: nextDraftThreads,
       logicalProjectDraftThreadKeyByLogicalProjectKey: nextLogicalMappings,
+      launchingDraftThreadKeys: nextLaunchingDraftThreadKeys,
       backgroundSubmissionThreadKeys: nextBackgroundSubmissionThreadKeys,
       promotedDraftRedirects: nextPromotedDraftRedirects,
       rewindingThreadKeys: new Set(
@@ -5163,6 +5203,7 @@ export function usePromotingDraftThreadKeys(): ReadonlyArray<string> {
 }
 
 export function markPromotedDraftThreadByRef(threadRef: ScopedThreadRef): void {
+  clearDraftLaunchByRef(threadRef);
   const draftStore = useComposerDraftStore.getState();
   for (const [draftId, draftThread] of Object.entries(draftStore.draftThreadsByThreadKey)) {
     if (
@@ -5179,6 +5220,7 @@ export function restoreFailedDraftThread(
   draftThread: DraftThreadState,
   threadId: ThreadId,
 ): void {
+  clearDraftLaunchByRef(scopeThreadRef(draftThread.environmentId, draftThread.threadId));
   useComposerDraftStore.setState((state) => ({
     draftThreadsByThreadKey: {
       ...state.draftThreadsByThreadKey,
@@ -5193,6 +5235,7 @@ export function restoreFailedDraftThread(
 }
 
 export function finalizePromotedDraftThreadByRef(threadRef: ScopedThreadRef): void {
+  clearDraftLaunchByRef(threadRef);
   const draftStore = useComposerDraftStore.getState();
   for (const [draftId, draftThread] of Object.entries(draftStore.draftThreadsByThreadKey)) {
     const promotedRef = draftThread.promotedTo;

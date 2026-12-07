@@ -35,13 +35,27 @@ let codexTextGenerationModulePromise:
   | undefined;
 
 function loadCodexAdapterModule() {
-  return (codexAdapterModulePromise ??=
-    import("../../orchestration-v2/Adapters/CodexAdapterV2.ts"));
+  if (codexAdapterModulePromise === undefined) {
+    codexAdapterModulePromise = import("../../orchestration-v2/Adapters/CodexAdapterV2.ts").catch(
+      (error) => {
+        codexAdapterModulePromise = undefined;
+        throw error;
+      },
+    );
+  }
+  return codexAdapterModulePromise;
 }
 
 function loadCodexTextGenerationModule() {
-  return (codexTextGenerationModulePromise ??=
-    import("../../textGeneration/CodexTextGeneration.ts"));
+  if (codexTextGenerationModulePromise === undefined) {
+    codexTextGenerationModulePromise = import("../../textGeneration/CodexTextGeneration.ts").catch(
+      (error) => {
+        codexTextGenerationModulePromise = undefined;
+        throw error;
+      },
+    );
+  }
+  return codexTextGenerationModulePromise;
 }
 
 export const makeLazyCodexAdapterV2 = Effect.fn("CodexLazyRuntime.makeLazyCodexAdapterV2")(

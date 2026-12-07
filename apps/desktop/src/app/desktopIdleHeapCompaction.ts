@@ -101,15 +101,24 @@ function clearMainIdleCompactTimer(): void {
 
 function armMainIdleCompactTimer(delayMs: number, enforceQuietWindow: boolean): void {
   clearMainIdleCompactTimer();
+  const armedAtMs = performance.now();
   // @effect-diagnostics-next-line globalTimers:off -- One-shot debounced unref'd timer parks at 0 wakeups/s when idle.
   mainIdleCompactTimer = setTimeout(
     () => {
       mainIdleCompactTimer = undefined;
+      const now = performance.now();
+      if (!enforceQuietWindow && lastMainIpcActivityAtMs > armedAtMs) {
+        const quietRemaining = Math.max(
+          0,
+          DEFAULT_MAIN_IDLE_COMPACT_DELAY_MS - (now - lastMainIpcActivityAtMs),
+        );
+        armMainIdleCompactTimer(quietRemaining, true);
+        return;
+      }
       if (enforceQuietWindow) {
         if (lastMainCompactAtMs > 0 && lastMainIpcActivityAtMs <= lastMainCompactAtMs) {
           return;
         }
-        const now = performance.now();
         const quietElapsed = now - lastMainIpcActivityAtMs;
         if (quietElapsed < DEFAULT_MAIN_IDLE_COMPACT_DELAY_MS) {
           armMainIdleCompactTimer(DEFAULT_MAIN_IDLE_COMPACT_DELAY_MS - quietElapsed, true);
