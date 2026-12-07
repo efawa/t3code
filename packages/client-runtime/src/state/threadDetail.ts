@@ -119,7 +119,6 @@ const structureVisibleTurnItemArrays = new WeakMap<
   OrchestrationV2ThreadProjection["visibleTurnItems"],
   ReadonlyArray<ThreadStructureVisibleTurnItem>
 >();
-const threadStructureMemo = new WeakMap<OrchestrationV2ThreadProjection, ThreadStructure>();
 const usageLimitNoticeMemo = new WeakMap<ThreadStructure, UsageLimitNoticeRows | null>();
 const resolvedQuestionAnswersMemo = new WeakMap<
   OrchestrationV2ThreadProjection["runtimeRequests"],
@@ -331,8 +330,6 @@ function toThreadStructureThread(thread: AppThread): ThreadStructureThread {
 }
 
 function toThreadStructure(projection: OrchestrationV2ThreadProjection): ThreadStructure {
-  const cached = threadStructureMemo.get(projection);
-  if (cached !== undefined) return cached;
   let turnItems = structureTurnItemArrays.get(projection.turnItems);
   if (turnItems === undefined) {
     turnItems = projection.turnItems.map(toThreadStructureTurnItem);
@@ -344,14 +341,12 @@ function toThreadStructure(projection: OrchestrationV2ThreadProjection): ThreadS
     structureVisibleTurnItemArrays.set(projection.visibleTurnItems, visibleTurnItems);
   }
   const { updatedAt: _updatedAt, ...structure } = projection;
-  const result: ThreadStructure = {
+  return {
     ...structure,
     thread: toThreadStructureThread(projection.thread),
     turnItems,
     visibleTurnItems,
   };
-  threadStructureMemo.set(projection, result);
-  return result;
 }
 
 // Overlays previous's structure on next, so the fields the strip functions

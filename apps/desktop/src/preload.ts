@@ -177,7 +177,13 @@ function unwrapEnsureSshEnvironmentResult(result: unknown) {
   return result as Awaited<ReturnType<DesktopBridge["ensureSshEnvironment"]>>;
 }
 
-const PRELOAD_STARTED_AT = performance.now();
+function preloadNowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : 0;
+}
+
+const PRELOAD_STARTED_AT = preloadNowMs();
 const LOCAL_ENVIRONMENT_BOOTSTRAPS_CACHE_TTL_MS = 1_500;
 const LOCAL_ENVIRONMENT_BOOTSTRAPS_EARLY_TTL_MS = 800;
 const LOCAL_ENVIRONMENT_BOOTSTRAPS_EMPTY_TTL_MS = 50;
@@ -328,7 +334,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     return cachedPreferredSystemLanguages;
   },
   getLocalEnvironmentBootstraps: () => {
-    const now = performance.now();
+    const now = preloadNowMs();
     if (
       cachedLocalEnvironmentBootstraps !== undefined &&
       now < cachedLocalEnvironmentBootstrapsExpiresAt

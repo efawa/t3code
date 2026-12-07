@@ -18,7 +18,7 @@ const waitForHostIdle = Effect.callback<void>((resume) => {
     resume(Effect.void);
     return;
   }
-  const handle = host.requestIdleCallback(() => resume(Effect.void), { timeout: 2_000 });
+  const handle = host.requestIdleCallback(() => resume(Effect.void), { timeout: 250 });
   return Effect.sync(() => {
     host.cancelIdleCallback?.(handle);
   });
@@ -32,20 +32,27 @@ export const runCachePersistence = Effect.fn("runCachePersistence")(function* <A
     readonly shouldSkip?: (value: A) => Effect.Effect<boolean>;
   },
 ) {
-  const takeLatest = Effect.fn("takeLatest")(function* (initial: A) {
+  const persistLatest = Effect.fn("persistLatest")(function* (initial: A) {
     yield* waitForHostIdle;
-    return Option.getOrElse(yield* Queue.poll(queue), () => initial);
+    const latest = Option.getOrElse(yield* Queue.poll(queue), () => initial);
+    const skip = options?.shouldSkip !== undefined ? yield* options.shouldSkip(latest) : false;
+    if (skip) return false;
+    yield* persist(latest);
+    return true;
   });
-  let next = yield* Queue.take(queue);
+  let next: Option.Option<A> = Option.some(yield* Queue.take(queue));
   yield* Effect.sleep("500 millis");
-  next = yield* takeLatest(next);
   while (true) {
-    const skip = options?.shouldSkip !== undefined ? yield* options.shouldSkip(next) : false;
-    if (!skip) {
-      yield* persist(next);
+    let persisted = false;
+    if (Option.isSome(next)) {
+      const { value } = next;
+      // Release the reference before awaiting persistence and cooldown sleep.
+      next = Option.none();
+      persisted = yield* persistLatest(value);
+    }
+    if (persisted) {
       yield* Effect.sleep("10 seconds");
     }
-    next = yield* Queue.take(queue);
-    next = yield* takeLatest(next);
+    next = Option.some(yield* Queue.take(queue));
   }
 });
