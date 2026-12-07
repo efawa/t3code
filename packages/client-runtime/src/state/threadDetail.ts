@@ -597,10 +597,13 @@ export function createEnvironmentThreadDetailAtoms<E>(
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-detail-cache:${key}`)),
   );
 
+  // Resolve dependent family atoms outside `Atom.make` so `Atom.withLabel`'s lazy Error stack
+  // capture never runs while an outer `NodeImpl` is on V8's call stack and pins its `_value`.
   const threadStateValueAtomFamily = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
+    const stateAtom = threadStateAtom(ref.environmentId, ref.threadId);
     return Atom.make((get) => {
-      const result = get(threadStateAtom(ref.environmentId, ref.threadId));
+      const result = get(stateAtom);
       if (AsyncResult.isSuccess(result)) {
         if (result.value !== EMPTY_ENVIRONMENT_THREAD_STATE || !result.waiting) {
           return result.value;
@@ -618,9 +621,11 @@ export function createEnvironmentThreadDetailAtoms<E>(
 
   const threadAtomFamily = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const stateValueAtom = threadStateValueAtomFamily(key);
     return Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+      const cache = get(detailCacheAtom);
+      const projection = Option.getOrNull(get(stateValueAtom).data);
       if (projection === cache.threadProjection) return cache.threadValue;
       cache.threadProjection = projection;
       cache.threadValue =
@@ -632,10 +637,12 @@ export function createEnvironmentThreadDetailAtoms<E>(
   // Streamed assistant and reasoning text replaces an item several times a
   // second. Readers of the thread's structure (runs, requests, which items
   // exist and their status) keep the previous value through those updates.
-  const quietThreadAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const next = get(threadAtomFamily(key));
+  const quietThreadAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const threadAtom = threadAtomFamily(key);
+    return Atom.make((get) => {
+      const cache = get(detailCacheAtom);
+      const next = get(threadAtom);
       if (next === null) {
         cache.quietProjection = null;
         cache.quietValue = null;
@@ -651,28 +658,33 @@ export function createEnvironmentThreadDetailAtoms<E>(
       // Comparing the latest projection lets consecutive replacements bypass history scans.
       cache.quietProjection = next?.projection ?? null;
       return cache.quietValue;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-quiet-thread:${key}`)),
-  );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-quiet-thread:${key}`));
+  });
 
   // Read from the structure so streamed text does not rescan runs and turn items.
-  const usageLimitNoticeRowsAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const thread = get(quietThreadAtomFamily(key));
+  const usageLimitNoticeRowsAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const quietThreadAtom = quietThreadAtomFamily(key);
+    return Atom.make((get) => {
+      const cache = get(detailCacheAtom);
+      const thread = get(quietThreadAtom);
       if (thread !== cache.usageLimitThread) {
         cache.usageLimitThread = thread;
         cache.usageLimitValue =
           thread === null ? null : memoizedUsageLimitNoticeRows(thread.projection);
       }
       return cache.usageLimitValue;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-usage-limit-notice:${key}`)),
-  );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-usage-limit-notice:${key}`));
+  });
 
   // Presentation only: the projection keeps every row for other readers.
-  const visibleTurnItemsAtomFamily = Atom.family((key: string) =>
-    Atom.make((get): OrchestrationV2ThreadProjection["visibleTurnItems"] => {
-      const cache = get(detailCacheAtomFamily(key));
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+  const visibleTurnItemsAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    const usageLimitNoticeRowsAtom = usageLimitNoticeRowsAtomFamily(key);
+    return Atom.make((get): OrchestrationV2ThreadProjection["visibleTurnItems"] => {
+      const cache = get(detailCacheAtom);
+      const projection = Option.getOrNull(get(stateValueAtom).data);
       if (projection === null) {
         cache.visibleRows = null;
         cache.visibleNotice = null;
@@ -699,20 +711,22 @@ export function createEnvironmentThreadDetailAtoms<E>(
           byRequests.set(projection.runtimeRequests, rows);
         }
       }
-      const notice = get(usageLimitNoticeRowsAtomFamily(key));
+      const notice = get(usageLimitNoticeRowsAtom);
       if (rows !== cache.visibleRows || notice !== cache.visibleNotice) {
         cache.visibleRows = rows;
         cache.visibleNotice = notice;
         cache.visibleValue = withoutUsageLimitNoticeRows(rows, notice);
       }
       return cache.visibleValue;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-visible-turn-items:${key}`)),
-  );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-visible-turn-items:${key}`));
+  });
 
-  const quietVisibleTurnItemsAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const thread = get(quietThreadAtomFamily(key));
+  const quietVisibleTurnItemsAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const quietThreadAtom = quietThreadAtomFamily(key);
+    return Atom.make((get) => {
+      const cache = get(detailCacheAtom);
+      const thread = get(quietThreadAtom);
       if (thread === null) return EMPTY_THREAD_STRUCTURE_TURN_ITEMS;
       if (!hasResolvedQuestionAnswers(thread.projection.runtimeRequests)) {
         return thread.projection.visibleTurnItems;
@@ -734,15 +748,17 @@ export function createEnvironmentThreadDetailAtoms<E>(
     }).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-quiet-thread-visible-turn-items:${key}`),
-    ),
-  );
+    );
+  });
 
   // Holds while only streamed assistant text moves, so the timeline re-renders on structure;
   // each streaming message reads its text through assistantMessageTextAtom.
-  const timelineVisibleTurnItemsAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const next = get(visibleTurnItemsAtomFamily(key));
+  const timelineVisibleTurnItemsAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const visibleTurnItemsAtom = visibleTurnItemsAtomFamily(key);
+    return Atom.make((get) => {
+      const cache = get(detailCacheAtom);
+      const next = get(visibleTurnItemsAtom);
       if (!sameApartFromStreamedAssistantText(cache.timelineValue, next)) {
         cache.timelineValue = next;
       }
@@ -750,16 +766,17 @@ export function createEnvironmentThreadDetailAtoms<E>(
     }).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-timeline-visible-turn-items:${key}`),
-    ),
-  );
+    );
+  });
 
   const assistantMessageTextAtomFamily = Atom.family((key: string) => {
     const separator = key.lastIndexOf("\u0000");
     const thread = key.slice(0, separator);
     const itemId = key.slice(separator + 1);
+    const visibleTurnItemsAtom = visibleTurnItemsAtomFamily(thread);
     let lastIndex = -1;
     return Atom.make((get) => {
-      const rows = get(visibleTurnItemsAtomFamily(thread));
+      const rows = get(visibleTurnItemsAtom);
       if (lastIndex >= 0 && lastIndex < rows.length) {
         const candidate = rows[lastIndex]!.item;
         if (candidate.id === itemId) {
@@ -779,12 +796,15 @@ export function createEnvironmentThreadDetailAtoms<E>(
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-assistant-message-text:${key}`));
   });
 
-  const queueWorkflowAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+  const queueWorkflowAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    const quietThreadAtom = quietThreadAtomFamily(key);
+    return Atom.make((get) => {
+      const cache = get(detailCacheAtom);
+      const projection = Option.getOrNull(get(stateValueAtom).data);
       // The structure holds through streamed text, so Stop is checked without a scan per chunk.
-      const structure = get(quietThreadAtomFamily(key));
+      const structure = get(quietThreadAtom);
       if (structure !== cache.queuePreviousStructure) {
         cache.queuePreviousStructure = structure;
         cache.queueStopRequested =
@@ -831,12 +851,14 @@ export function createEnvironmentThreadDetailAtoms<E>(
         cache.queuePrevious = { ...cache.queuePrevious, messages: projection.messages };
       }
       return cache.queueValue;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue:${key}`)),
-  );
-  const runStopAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue:${key}`));
+  });
+  const runStopAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make((get) => {
+      const cache = get(detailCacheAtom);
+      const projection = Option.getOrNull(get(stateValueAtom).data);
       if (projection === null) {
         cache.runStopPrevious = null;
         cache.runStopValue = null;
@@ -857,12 +879,14 @@ export function createEnvironmentThreadDetailAtoms<E>(
         }
       }
       return cache.runStopValue;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-run-stop:${key}`)),
-  );
-  const queuedCountAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-run-stop:${key}`));
+  });
+  const queuedCountAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make((get) => {
+      const cache = get(detailCacheAtom);
+      const projection = Option.getOrNull(get(stateValueAtom).data);
       if (projection === null) {
         cache.queuedCountPrevious = null;
         cache.queuedCountValue = 0;
@@ -894,13 +918,15 @@ export function createEnvironmentThreadDetailAtoms<E>(
         cache.queuedCountPrevious = { ...cache.queuedCountPrevious, messages: projection.messages };
       }
       return cache.queuedCountValue;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue-count:${key}`)),
-  );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue-count:${key}`));
+  });
 
-  const turnSubagentsAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+  const turnSubagentsAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make((get) => {
+      const cache = get(detailCacheAtom);
+      const projection = Option.getOrNull(get(stateValueAtom).data);
       if (projection === null) {
         cache.turnSubagentsPrevious = null;
         cache.turnSubagentsValue = null;
@@ -925,13 +951,15 @@ export function createEnvironmentThreadDetailAtoms<E>(
         }
       }
       return cache.turnSubagentsValue;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-turn-subagents:${key}`)),
-  );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-turn-subagents:${key}`));
+  });
 
-  const checkpointSummariesAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+  const checkpointSummariesAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make((get) => {
+      const cache = get(detailCacheAtom);
+      const projection = Option.getOrNull(get(stateValueAtom).data);
       if (projection === null) {
         cache.checkpointSummariesPrevious = null;
         cache.checkpointSummariesValue = EMPTY_CHECKPOINT_SUMMARIES;
@@ -968,30 +996,34 @@ export function createEnvironmentThreadDetailAtoms<E>(
         };
       }
       return cache.checkpointSummariesValue;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-checkpoint-summaries:${key}`)),
-  );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-checkpoint-summaries:${key}`));
+  });
 
-  const lastVisitedAtAtomFamily = Atom.family((key: string) =>
-    Atom.make(
-      (get) =>
-        Option.getOrNull(get(threadStateValueAtomFamily(key)).data)?.thread.lastVisitedAt ?? null,
-    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-last-visited:${key}`)),
-  );
-  const updatedAtAtomFamily = Atom.family((key: string) =>
-    Atom.make(
-      (get) => Option.getOrNull(get(threadStateValueAtomFamily(key)).data)?.updatedAt ?? null,
-    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-updated-at:${key}`)),
-  );
-  const worktreePathAtomFamily = Atom.family((key: string) =>
-    Atom.make(
-      (get) =>
-        Option.getOrNull(get(threadStateValueAtomFamily(key)).data)?.thread.worktreePath ?? null,
-    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-worktree:${key}`)),
-  );
-  const pendingRequestsAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const cache = get(detailCacheAtomFamily(key));
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+  const lastVisitedAtAtomFamily = Atom.family((key: string) => {
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make(
+      (get) => Option.getOrNull(get(stateValueAtom).data)?.thread.lastVisitedAt ?? null,
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-last-visited:${key}`));
+  });
+  const updatedAtAtomFamily = Atom.family((key: string) => {
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make((get) => Option.getOrNull(get(stateValueAtom).data)?.updatedAt ?? null).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`environment-thread-updated-at:${key}`),
+    );
+  });
+  const worktreePathAtomFamily = Atom.family((key: string) => {
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make(
+      (get) => Option.getOrNull(get(stateValueAtom).data)?.thread.worktreePath ?? null,
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-worktree:${key}`));
+  });
+  const pendingRequestsAtomFamily = Atom.family((key: string) => {
+    const detailCacheAtom = detailCacheAtomFamily(key);
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make((get) => {
+      const cache = get(detailCacheAtom);
+      const projection = Option.getOrNull(get(stateValueAtom).data);
       if (projection === null) {
         cache.pendingRequestsPrevious = null;
         cache.pendingRequestsValue = null;
@@ -1041,42 +1073,48 @@ export function createEnvironmentThreadDetailAtoms<E>(
         });
       }
       return cache.pendingRequestsValue;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-pending-requests:${key}`)),
-  );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-pending-requests:${key}`));
+  });
 
-  const statusAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => get(threadStateValueAtomFamily(key)).status).pipe(
+  const statusAtomFamily = Atom.family((key: string) => {
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make((get) => get(stateValueAtom).status).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-status:${key}`),
-    ),
-  );
-  const sequenceAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => get(threadStateValueAtomFamily(key)).sequence).pipe(
+    );
+  });
+  const sequenceAtomFamily = Atom.family((key: string) => {
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make((get) => get(stateValueAtom).sequence).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-sequence:${key}`),
-    ),
-  );
-  const errorAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => Option.getOrNull(get(threadStateValueAtomFamily(key)).error)).pipe(
+    );
+  });
+  const errorAtomFamily = Atom.family((key: string) => {
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make((get) => Option.getOrNull(get(stateValueAtom).error)).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-error:${key}`),
-    ),
-  );
-  const historyAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => get(threadStateValueAtomFamily(key)).history).pipe(
+    );
+  });
+  const historyAtomFamily = Atom.family((key: string) => {
+    const stateValueAtom = threadStateValueAtomFamily(key);
+    return Atom.make((get) => get(stateValueAtom).history).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-history:${key}`),
-    ),
-  );
+    );
+  });
 
-  const workspaceMutationIdAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) =>
+  const workspaceMutationIdAtomFamily = Atom.family((key: string) => {
+    const quietVisibleTurnItemsAtom = quietVisibleTurnItemsAtomFamily(key);
+    const checkpointSummariesAtom = checkpointSummariesAtomFamily(key);
+    return Atom.make((get) =>
       deriveWorkspaceMutationId(
-        get(quietVisibleTurnItemsAtomFamily(key)),
-        get(checkpointSummariesAtomFamily(key)).at(-1)?.completedAt ?? null,
+        get(quietVisibleTurnItemsAtom),
+        get(checkpointSummariesAtom).at(-1)?.completedAt ?? null,
       ),
-    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-workspace-mutation-id:${key}`)),
-  );
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-workspace-mutation-id:${key}`));
+  });
 
   return {
     worktreePathAtom: (ref: ScopedThreadRef) => worktreePathAtomFamily(threadKey(ref)),

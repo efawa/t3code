@@ -728,22 +728,27 @@ export function createEnvironmentThreadShellAtoms(input: {
 
   const threadShellAtomFamily = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
+    const shellCacheAtom = threadShellCacheAtomFamily(key);
+    const removedAtom = environmentRemovedAtom(ref.environmentId);
+    const threadIndexAtom = environmentThreadIndexAtom(ref.environmentId);
+    const subagentRequestsAtom = pendingSubagentRequestsAtom(ref.environmentId);
+    const connectionPhaseAtom = input.connectionPhaseAtom(ref.environmentId);
     return Atom.make((get) => {
-      const box = get(threadShellCacheAtomFamily(key));
-      if (get(environmentRemovedAtom(ref.environmentId))) {
+      const box = get(shellCacheAtom);
+      if (get(removedAtom)) {
         box.source = null;
         box.value = null;
         return null;
       }
-      const source = get(environmentThreadIndexAtom(ref.environmentId)).get(ref.threadId) ?? null;
+      const source = get(threadIndexAtom).get(ref.threadId) ?? null;
       if (source === null) {
         box.source = null;
         box.value = null;
         return null;
       }
-      const subagentRequests = get(pendingSubagentRequestsAtom(ref.environmentId));
+      const subagentRequests = get(subagentRequestsAtom);
       const request = subagentRequests.get(ref.threadId) ?? null;
-      const connectionPhase = get(input.connectionPhaseAtom(ref.environmentId));
+      const connectionPhase = get(connectionPhaseAtom);
       const remoteWork = get(remoteWorkAtom);
       const remote = remoteWork.has(key);
       if (
@@ -773,18 +778,20 @@ export function createEnvironmentThreadShellAtoms(input: {
 
   // Keeps the previous shell while only recorded opens or (during a run) streaming
   // ticks changed; anything that needs live opens or counts reads threadShellAtom.
-  const quietThreadShellAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const box = get(threadShellCacheAtomFamily(key));
-      const next = get(threadShellAtomFamily(key));
+  const quietThreadShellAtomFamily = Atom.family((key: string) => {
+    const shellCacheAtom = threadShellCacheAtomFamily(key);
+    const threadShellAtom = threadShellAtomFamily(key);
+    return Atom.make((get) => {
+      const box = get(shellCacheAtom);
+      const next = get(threadShellAtom);
       if (next === box.quietValue) return box.quietValue;
       if (box.quietValue !== null && next !== null && sameQuietThreadShell(box.quietValue, next)) {
         return box.quietValue;
       }
       box.quietValue = next;
       return next;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-quiet-thread-shell:${key}`)),
-  );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-quiet-thread-shell:${key}`));
+  });
 
   const hasChildThreadInputsAtom = Atom.make((get) => {
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
@@ -796,9 +803,10 @@ export function createEnvironmentThreadShellAtoms(input: {
   // Child approvals and questions are hidden with their sidebar rows. Read their
   // shell summaries, without subscribing to every child transcript. A task
   // delegated to a linked environment is a child too, with its own subagents.
-  const childThreadInputsAtomFamily = Atom.family((key: string) =>
-    Atom.make((get) => {
-      const box = get(threadShellCacheAtomFamily(key));
+  const childThreadInputsAtomFamily = Atom.family((key: string) => {
+    const shellCacheAtom = threadShellCacheAtomFamily(key);
+    return Atom.make((get) => {
+      const box = get(shellCacheAtom);
       if (!get(hasChildThreadInputsAtom)) {
         if (box.childInputs.length !== 0) box.childInputs = EMPTY_THREAD_SHELLS;
         return box.childInputs;
@@ -866,28 +874,27 @@ export function createEnvironmentThreadShellAtoms(input: {
       }
       box.childInputs = next;
       return next;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-child-thread-inputs:${key}`)),
-  );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-child-thread-inputs:${key}`));
+  });
 
   // A parent's side chats. Rows read only ids, titles and whether one needs the user, so
   // streaming updates keep the old array.
   const sideChatsAtomFamily = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
+    const shellCacheAtom = threadShellCacheAtomFamily(key);
+    const sideChatsByParentAtom = environmentSideChatsByParentAtom(ref.environmentId);
+    const subagentRequestsAtom = pendingSubagentRequestsAtom(ref.environmentId);
+    const connectionPhaseAtom = input.connectionPhaseAtom(ref.environmentId);
     return Atom.make((get) => {
-      const box = get(threadShellCacheAtomFamily(key));
-      const sideChats = get(environmentSideChatsByParentAtom(ref.environmentId)).get(ref.threadId);
+      const box = get(shellCacheAtom);
+      const sideChats = get(sideChatsByParentAtom).get(ref.threadId);
       if (sideChats === undefined) {
         box.sideChats = EMPTY_THREAD_SHELLS;
         return box.sideChats;
       }
-      const subagentRequests = get(pendingSubagentRequestsAtom(ref.environmentId));
+      const subagentRequests = get(subagentRequestsAtom);
       const next = sideChats.map((thread) =>
-        scopedThread(
-          ref.environmentId,
-          thread,
-          subagentRequests,
-          get(input.connectionPhaseAtom(ref.environmentId)),
-        ),
+        scopedThread(ref.environmentId, thread, subagentRequests, get(connectionPhaseAtom)),
       );
       if (
         box.sideChats.length === next.length &&
@@ -924,8 +931,9 @@ export function createEnvironmentThreadShellAtoms(input: {
 
   const threadShellsForProjectRefsAtomFamily = Atom.family((key: string) => {
     const projectRefs = parseProjectRefCollectionKey(key);
+    const cacheAtom = projectRefsShellCacheAtomFamily(key);
     return Atom.make((get) => {
-      const box = get(projectRefsShellCacheAtomFamily(key));
+      const box = get(cacheAtom);
       const next: EnvironmentThreadShell[] = [];
       const remote = get(remoteWorkAtom);
       const seen = new Set<string>();

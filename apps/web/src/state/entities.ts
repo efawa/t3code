@@ -473,6 +473,8 @@ export function selectThreadRelationshipShells(
 
 const relationshipShellsAtomFamily = Atom.family((key: string) => {
   const ref = parseThreadKey(key);
+  const quietThreadAtom = environmentThreadDetails.quietThreadAtom(ref);
+  const environmentThreadsAtom = environmentThreadShells.environmentThreadsAtom(ref.environmentId);
   let previous: ReadonlyArray<OrchestrationV2ThreadShell> = [];
   return Atom.make((get) => {
     get.addFinalizer(() => {
@@ -480,8 +482,8 @@ const relationshipShellsAtomFamily = Atom.family((key: string) => {
     });
     const next = selectThreadRelationshipShells(
       ref.threadId,
-      get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null,
-      get(environmentThreadShells.environmentThreadsAtom(ref.environmentId)),
+      get(quietThreadAtom)?.projection ?? null,
+      get(environmentThreadsAtom),
     ).map(
       (thread) =>
         get(
@@ -505,10 +507,11 @@ export function useThreadRelationshipShells(
 
 const reopenedRemoteTasksAtomFamily = Atom.family((key: string) => {
   const ref = parseThreadKey(key);
+  const quietThreadAtom = environmentThreadDetails.quietThreadAtom(ref);
   return Atom.make((get) => {
     const reopened = new Set<NodeId>();
     const seen = new Set<string>();
-    const tasks = get(environmentThreadDetails.quietThreadAtom(ref))?.projection.subagents ?? [];
+    const tasks = get(quietThreadAtom)?.projection.subagents ?? [];
     // Follow-ups share a child thread, so only its newest task shows the live work.
     for (const task of tasks.toReversed()) {
       const child = task.remoteChild;
